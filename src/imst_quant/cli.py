@@ -2604,6 +2604,30 @@ Examples:
     mi_parser.add_argument("--trigger", type=float, default=26.5, help="Bulge trigger level (default: 26.5)")
     mi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- tsi subcommand ---
+    tsi_parser = subparsers.add_parser(
+        "tsi",
+        help="True Strength Index: double-smoothed momentum, zero/signal crosses and extremes",
+    )
+    tsi_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    tsi_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    tsi_parser.add_argument("--long", type=int, default=25, help="First EMA span (default: 25)")
+    tsi_parser.add_argument("--short", type=int, default=13, help="Second EMA span (default: 13)")
+    tsi_parser.add_argument("--signal", type=int, default=7, help="Signal EMA span (default: 7)")
+    tsi_parser.add_argument("--extreme", type=float, default=25.0,
+                            help="Overbought/oversold level (default: 25)")
+    tsi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- dpo subcommand ---
+    dpo_parser = subparsers.add_parser(
+        "dpo",
+        help="Detrended Price Oscillator: cycle position and estimated dominant cycle length",
+    )
+    dpo_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    dpo_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    dpo_parser.add_argument("--period", type=int, default=20, help="SMA window (default: 20)")
+    dpo_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -11774,6 +11798,122 @@ def cmd_massindex(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tsi(args: argparse.Namespace) -> int:
+    """Report the True Strength Index, its signal line, crosses and zone.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import true_strength_index
+
+    if min(args.long, args.short, args.signal) < 1 or args.extreme <= 0:
+        print("Error: need --long, --short, --signal >= 1 and --extreme > 0")
+        return 1
+    # ponytail: EMAs never fully warm up; require ~2x the slow spans so early bars don't dominate
+    df = _load_clean_ohlc(args, [args.close_col], 2 * (args.long + args.short) + args.signal)
+    if df is None:
+        return 1
+
+    out = true_strength_index(df, close_col=args.close_col, long=args.long,
+                              short=args.short, signal=args.signal).drop_nulls(["tsi"])
+    tsi, sig = out["tsi"].to_list(), out["tsi_signal"].to_list()
+    gap = [a - b for a, b in zip(tsi, sig)]
+    zero_dir, zero_ago, _ = _last_cross(tsi)
+    sig_dir, sig_ago, _ = _last_cross(gap)
+    zone = "overbought" if tsi[-1] > args.extreme else "oversold" if tsi[-1] < -args.extreme else "neutral"
+    result = {
+        "n_bars": df.height,
+        "tsi": tsi[-1],
+        "signal": sig[-1],
+        "zone": zone,
+        "momentum": "bullish" if tsi[-1] > 0 else "bearish" if tsi[-1] < 0 else "flat",
+        "above_signal": gap[-1] > 0,
+        "last_zero_cross": zero_dir,
+        "bars_since_zero_cross": zero_ago,
+        "last_signal_cross": sig_dir,
+        "bars_since_signal_cross": sig_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    def since(d, ago):
+        return f"{d.upper()} {ago} bars ago" if d else "none"
+
+    print("\n=== True Strength Index ===\n")
+    print(f"Bars: {df.height}   Long/Short/Signal: {args.long}/{args.short}/{args.signal}")
+    print(f"TSI: {tsi[-1]:+.2f}   Signal: {sig[-1]:+.2f}   Zone: {zone.upper()}")
+    print(f"Zero cross: {since(zero_dir, zero_ago)}   Signal cross: {since(sig_dir, sig_ago)}")
+    print()
+    return 0
+
+
+def cmd_dpo(args: argparse.Namespace) -> int:
+    """Report the Detrended Price Oscillator and the dominant cycle it implies.
+
+    The cycle length is estimated as twice the median spacing between DPO
+    zero crosses (each cross is a half-cycle).
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+    import statistics
+
+    from imst_quant.utils.technical_indicators import detrended_price_oscillator
+
+    if args.period < 2:
+        print("Error: --period must be >= 2")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.period + 2)
+    if df is None:
+        return 1
+
+    vals = detrended_price_oscillator(df, close_col=args.close_col,
+                                      period=args.period)["dpo"].drop_nulls().to_list()
+    cross_idx, prev = [], 0
+    for i, v in enumerate(vals):
+        sgn = (v > 0) - (v < 0)
+        if sgn:
+            if prev and sgn != prev:
+                cross_idx.append(i)
+            prev = sgn
+    spacing = [b - a for a, b in zip(cross_idx, cross_idx[1:])]
+    cycle = 2 * statistics.median(spacing) if spacing else None
+    last_close = df[args.close_col][-1]
+    result = {
+        "n_bars": df.height,
+        "dpo": vals[-1],
+        "dpo_pct": 100 * vals[-1] / last_close,
+        "phase": "above_trend" if vals[-1] > 0 else "below_trend" if vals[-1] < 0 else "on_trend",
+        "zero_crosses": len(cross_idx),
+        "bars_since_cross": len(vals) - 1 - cross_idx[-1] if cross_idx else None,
+        "est_cycle_bars": cycle,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Detrended Price Oscillator ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"DPO: {vals[-1]:+.4f} ({result['dpo_pct']:+.2f}% of price)   Phase: {result['phase'].upper()}")
+    ago = result["bars_since_cross"]
+    print(f"Zero crosses: {len(cross_idx)}   Last: " + (f"{ago} bars ago" if ago is not None else "none")
+          + "   Est. cycle: " + (f"{cycle:g} bars" if cycle else "n/a"))
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -13368,6 +13508,8 @@ COMMANDS = {
         "coppock": cmd_coppock,
         "kst": cmd_kst,
         "massindex": cmd_massindex,
+        "tsi": cmd_tsi,
+        "dpo": cmd_dpo,
         "confluence": cmd_confluence,
 }
 

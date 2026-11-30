@@ -1988,3 +1988,73 @@ def mass_index(
     e1 = rng.ewm_mean(span=ema_period, adjust=False)
     ratio = _safe_ratio(e1, e1.ewm_mean(span=ema_period, adjust=False), 1.0)
     return df.with_columns(ratio.rolling_sum(sum_period).alias("mass_index"))
+
+
+def true_strength_index(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    long: int = 25,
+    short: int = 13,
+    signal: int = 7,
+) -> pl.DataFrame:
+    """Blau's True Strength Index: double-smoothed momentum in [-100, 100].
+
+    ``tsi = 100 * EMA(EMA(d, long), short) / EMA(EMA(|d|, long), short)`` with
+    ``d`` the close-to-close change; ``tsi_signal = EMA(tsi, signal)``. The
+    double EMA removes most noise while keeping the sign of persistent drift.
+    A window with no movement is 0 (neutral).
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Close column name.
+        long, short, signal: EMA spans (all >= 1).
+
+    Returns:
+        DataFrame with added ``tsi`` and ``tsi_signal``; null on the first row.
+
+    Example:
+        >>> true_strength_index(pl.DataFrame({"close": [1.0, 2, 3]}), long=2, short=2, signal=2)["tsi"].to_list()
+        [None, 100.0, 100.0]
+    """
+    if min(long, short, signal) < 1:
+        raise ValueError("long, short and signal must be >= 1")
+
+    d = pl.col(close_col).cast(pl.Float64).diff()
+
+    def ds(x: pl.Expr) -> pl.Expr:
+        return x.ewm_mean(span=long, adjust=False).ewm_mean(span=short, adjust=False)
+
+    out = df.with_columns(_safe_ratio(100 * ds(d), ds(d.abs()), 0.0).alias("tsi"))
+    return out.with_columns(pl.col("tsi").ewm_mean(span=signal, adjust=False).alias("tsi_signal"))
+
+
+def detrended_price_oscillator(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    period: int = 20,
+) -> pl.DataFrame:
+    """Detrended Price Oscillator (causal form): strips trend to expose cycles.
+
+    ``dpo = close.shift(period // 2 + 1) - SMA(close, period)``: the price from
+    half a window back against the current average. Comparing to a lagged
+    price instead of the centered SMA keeps it free of look-ahead. Peaks and
+    troughs of ``dpo`` mark the dominant cycle; its zero crosses are
+    half-cycles.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Close column name.
+        period: SMA window (>= 2).
+
+    Returns:
+        DataFrame with added ``dpo``; null during warmup.
+
+    Example:
+        >>> detrended_price_oscillator(pl.DataFrame({"close": [2.0] * 4}), period=2)["dpo"].to_list()
+        [None, None, 0.0, 0.0]
+    """
+    if period < 2:
+        raise ValueError(f"period must be >= 2, got {period}")
+
+    c = pl.col(close_col).cast(pl.Float64)
+    return df.with_columns((c.shift(period // 2 + 1) - c.rolling_mean(period)).alias("dpo"))
