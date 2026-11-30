@@ -2297,3 +2297,70 @@ def relative_vigor_index(
     num, den = w(c - o).rolling_mean(period), w(h - lo).rolling_mean(period)
     out = df.with_columns(_safe_ratio(num, den, 0.0).alias("rvgi"))
     return out.with_columns(w(pl.col("rvgi")).alias("rvgi_signal"))
+
+
+def price_volume_trend(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    volume_col: str = "volume",
+) -> pl.DataFrame:
+    """Price Volume Trend: cumulative volume weighted by the percent price change.
+
+    ``pvt = cumsum(volume * (close / close[-1] - 1))`` with 0 on the first bar.
+    Unlike OBV, a 0.1% move adds only 0.1% of the bar's volume.
+
+    Args:
+        df: DataFrame with close and volume columns, oldest first.
+        close_col, volume_col: Column names.
+
+    Returns:
+        DataFrame with added ``pvt``.
+
+    Example:
+        >>> df = pl.DataFrame({"close": [1.0, 2.0, 4.0], "volume": [10.0] * 3})
+        >>> price_volume_trend(df)["pvt"].to_list()
+        [0.0, 10.0, 20.0]
+    """
+    c = pl.col(close_col).cast(pl.Float64)
+    step = (pl.col(volume_col).cast(pl.Float64) * (c / c.shift(1) - 1)).fill_null(0.0)
+    return df.with_columns(step.cum_sum().alias("pvt"))
+
+
+def volume_indices(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    volume_col: str = "volume",
+    signal: int = 255,
+) -> pl.DataFrame:
+    """Negative and Positive Volume Index, both starting at 1000.
+
+    NVI compounds the price return only on bars where volume fell versus the
+    prior bar (the "smart money" quiet days); PVI only where volume rose (the
+    crowd). Each is paired with an EMA of span ``signal`` (255 is the classic
+    one-year line).
+
+    Args:
+        df: DataFrame with close and volume columns, oldest first.
+        close_col, volume_col: Column names.
+        signal: EMA span (>= 1).
+
+    Returns:
+        DataFrame with added ``nvi``, ``pvi``, ``nvi_signal`` and ``pvi_signal``.
+
+    Example:
+        >>> df = pl.DataFrame({"close": [100.0, 110.0, 121.0], "volume": [5.0, 3.0, 4.0]})
+        >>> out = volume_indices(df, signal=2)
+        >>> out["nvi"].round(2).to_list(), out["pvi"].round(2).to_list()
+        ([1000.0, 1100.0, 1100.0], [1000.0, 1000.0, 1100.0])
+    """
+    if signal < 1:
+        raise ValueError(f"signal must be >= 1, got {signal}")
+
+    c, v = pl.col(close_col).cast(pl.Float64), pl.col(volume_col).cast(pl.Float64)
+    growth = c / c.shift(1)
+    nvi = 1000 * pl.when(v < v.shift(1)).then(growth).otherwise(1.0).cum_prod()
+    pvi = 1000 * pl.when(v > v.shift(1)).then(growth).otherwise(1.0).cum_prod()
+    out = df.with_columns(nvi.alias("nvi"), pvi.alias("pvi"))
+    return out.with_columns(
+        pl.col("nvi").ewm_mean(span=signal, adjust=False).alias("nvi_signal"),
+        pl.col("pvi").ewm_mean(span=signal, adjust=False).alias("pvi_signal"))

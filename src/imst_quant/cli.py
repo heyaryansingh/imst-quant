@@ -2709,6 +2709,29 @@ Examples:
     rv_parser.add_argument("--period", type=int, default=10, help="SMA window (default: 10)")
     rv_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- pvt subcommand ---
+    pvt_parser = subparsers.add_parser(
+        "pvt",
+        help="Price Volume Trend: percent-weighted cumulative volume, slope and price divergence",
+    )
+    pvt_parser.add_argument("--data", required=True, help="Parquet file with close and volume columns")
+    pvt_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    pvt_parser.add_argument("--volume-col", default="volume", help="Volume column (default: volume)")
+    pvt_parser.add_argument("--lookback", type=int, default=20,
+                            help="Bars for slope and price vs PVT divergence check (default: 20)")
+    pvt_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- nvi subcommand ---
+    nvi_parser = subparsers.add_parser(
+        "nvi",
+        help="Negative/Positive Volume Index: smart-money vs crowd trend against their EMAs",
+    )
+    nvi_parser.add_argument("--data", required=True, help="Parquet file with close and volume columns")
+    nvi_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    nvi_parser.add_argument("--volume-col", default="volume", help="Volume column (default: volume)")
+    nvi_parser.add_argument("--signal", type=int, default=255, help="Signal EMA span (default: 255)")
+    nvi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -12321,6 +12344,110 @@ def cmd_rvgi(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pvt(args: argparse.Namespace) -> int:
+    """Report the Price Volume Trend slope and any price vs PVT divergence.
+
+    Divergence compares the sign of the price change and the PVT change over
+    ``--lookback`` bars: price up / PVT down is *bearish* (rally on selling
+    volume), price down / PVT up is *bullish* (selloff on buying volume).
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import price_volume_trend
+
+    if args.lookback < 1:
+        print("Error: need --lookback >= 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col, args.volume_col], args.lookback + 1)
+    if df is None:
+        return 1
+
+    out = price_volume_trend(df, close_col=args.close_col, volume_col=args.volume_col)
+    pvt, close = out["pvt"].to_list(), out[args.close_col].to_list()
+    k = args.lookback
+    d_px, d_pvt = close[-1] - close[-1 - k], pvt[-1] - pvt[-1 - k]
+    divergence = ("bearish" if d_px > 0 and d_pvt < 0 else
+                  "bullish" if d_px < 0 and d_pvt > 0 else None)
+    result = {
+        "n_bars": df.height,
+        "pvt": pvt[-1],
+        "slope_per_bar": d_pvt / k,
+        "trend": "accumulation" if d_pvt > 0 else "distribution" if d_pvt < 0 else "flat",
+        "divergence": divergence,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Price Volume Trend ===\n")
+    print(f"Bars: {df.height}   Lookback: {k}")
+    print(f"PVT: {pvt[-1]:+,.0f}   Slope/bar: {result['slope_per_bar']:+,.0f}   "
+          f"Trend: {result['trend'].upper()}")
+    print(f"Divergence: {(divergence or 'none').upper()}")
+    print()
+    return 0
+
+
+def cmd_nvi(args: argparse.Namespace) -> int:
+    """Report the Negative and Positive Volume Index against their EMAs.
+
+    NVI above its EMA reads *smart money bullish* (price rising on quiet days);
+    PVI above its EMA reads *crowd bullish* (price rising on busy days).
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import volume_indices
+
+    if args.signal < 1:
+        print("Error: need --signal >= 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col, args.volume_col], max(args.signal, 2))
+    if df is None:
+        return 1
+
+    out = volume_indices(df, close_col=args.close_col, volume_col=args.volume_col, signal=args.signal)
+
+    def side(name: str) -> str:
+        gap = out[name][-1] - out[f"{name}_signal"][-1]
+        return "bullish" if gap > 0 else "bearish" if gap < 0 else "neutral"
+
+    result = {
+        "n_bars": df.height,
+        "nvi": out["nvi"][-1],
+        "nvi_signal": out["nvi_signal"][-1],
+        "smart_money": side("nvi"),
+        "pvi": out["pvi"][-1],
+        "pvi_signal": out["pvi_signal"][-1],
+        "crowd": side("pvi"),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Negative/Positive Volume Index ===\n")
+    print(f"Bars: {df.height}   Signal EMA: {args.signal}")
+    print(f"NVI: {result['nvi']:,.1f} (EMA {result['nvi_signal']:,.1f})   "
+          f"Smart money: {result['smart_money'].upper()}")
+    print(f"PVI: {result['pvi']:,.1f} (EMA {result['pvi_signal']:,.1f})   "
+          f"Crowd: {result['crowd'].upper()}")
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -13923,6 +14050,8 @@ COMMANDS = {
         "chaikinosc": cmd_chaikinosc,
         "klinger": cmd_klinger,
         "rvgi": cmd_rvgi,
+        "pvt": cmd_pvt,
+        "nvi": cmd_nvi,
         "confluence": cmd_confluence,
 }
 
