@@ -1765,3 +1765,71 @@ def ppo(
     out = df.with_columns((100 * (c.ewm_mean(span=fast, adjust=False) - slow_ema) / slow_ema).alias("ppo"))
     out = out.with_columns(pl.col("ppo").ewm_mean(span=signal, adjust=False).alias("ppo_signal"))
     return out.with_columns((pl.col("ppo") - pl.col("ppo_signal")).alias("ppo_hist"))
+
+
+def chande_momentum(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    period: int = 14,
+) -> pl.DataFrame:
+    """Chande Momentum Oscillator: net up-move share of total movement, in [-100, 100].
+
+    ``cmo = 100 * (sum_up - sum_down) / (sum_up + sum_down)`` over ``period``
+    close-to-close changes. Unlike RSI it is unsmoothed and symmetric around 0;
+    readings beyond +/-50 are conventionally overbought/oversold. A window with
+    no movement is 0 (neutral), not NaN.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Close column name.
+        period: Number of changes summed (>= 1).
+
+    Returns:
+        DataFrame with added ``cmo``; null for the first ``period`` rows.
+
+    Example:
+        >>> chande_momentum(pl.DataFrame({"close": [1.0, 2, 3, 4]}), period=2)["cmo"].to_list()
+        [None, None, 100.0, 100.0]
+    """
+    if period < 1:
+        raise ValueError(f"period must be >= 1, got {period}")
+
+    d = pl.col(close_col).cast(pl.Float64).diff()
+    up = d.clip(lower_bound=0).rolling_sum(period)
+    down = (-d).clip(lower_bound=0).rolling_sum(period)
+    return df.with_columns(_safe_ratio(100 * (up - down), up + down, 0.0).alias("cmo"))
+
+
+def awesome_oscillator(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    fast: int = 5,
+    slow: int = 34,
+) -> pl.DataFrame:
+    """Bill Williams' Awesome Oscillator: fast minus slow SMA of the median price.
+
+    ``ao = SMA((high + low) / 2, fast) - SMA((high + low) / 2, slow)``.
+    Positive means short-term momentum above the longer baseline; zero-line
+    crosses and the bar-over-bar change (``ao_delta``, "green"/"red" bars) are
+    the usual signals.
+
+    Args:
+        df: DataFrame with high/low, oldest first.
+        high_col, low_col: Column names.
+        fast, slow: SMA windows with 1 <= fast < slow.
+
+    Returns:
+        DataFrame with added ``ao`` and ``ao_delta``; null during warmup.
+
+    Example:
+        >>> df = pl.DataFrame({"high": [2.0] * 4, "low": [1.0] * 4})
+        >>> awesome_oscillator(df, fast=1, slow=2)["ao"].to_list()
+        [None, 0.0, 0.0, 0.0]
+    """
+    if not 1 <= fast < slow:
+        raise ValueError(f"need 1 <= fast < slow, got {fast}, {slow}")
+
+    mid = (pl.col(high_col).cast(pl.Float64) + pl.col(low_col).cast(pl.Float64)) / 2
+    out = df.with_columns((mid.rolling_mean(fast) - mid.rolling_mean(slow)).alias("ao"))
+    return out.with_columns(pl.col("ao").diff().alias("ao_delta"))

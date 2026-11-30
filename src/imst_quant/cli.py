@@ -2531,6 +2531,29 @@ Examples:
     ppo_parser.add_argument("--signal", type=int, default=9, help="Signal EMA span (default: 9)")
     ppo_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- cmo subcommand ---
+    cmo_parser = subparsers.add_parser(
+        "cmo",
+        help="Chande Momentum Oscillator: value, zone, streak and latest zero cross",
+    )
+    cmo_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    cmo_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    cmo_parser.add_argument("--period", type=int, default=14, help="Lookback in changes (default: 14)")
+    cmo_parser.add_argument("--level", type=float, default=50.0, help="|cmo| overbought/oversold level (default: 50)")
+    cmo_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- ao subcommand ---
+    ao_parser = subparsers.add_parser(
+        "ao",
+        help="Awesome Oscillator: median-price momentum, bar color streak, zero cross, saucer setup",
+    )
+    ao_parser.add_argument("--data", required=True, help="Parquet file with high/low columns")
+    ao_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    ao_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    ao_parser.add_argument("--fast", type=int, default=5, help="Fast SMA window (default: 5)")
+    ao_parser.add_argument("--slow", type=int, default=34, help="Slow SMA window (default: 34)")
+    ao_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -11360,6 +11383,122 @@ def cmd_ppo(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cmo(args: argparse.Namespace) -> int:
+    """Report the Chande Momentum Oscillator, its zone, streak and latest zero cross.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import chande_momentum
+
+    if args.period < 1 or not 0 < args.level < 100:
+        print("Error: need --period >= 1 and 0 < --level < 100")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.period + 2)
+    if df is None:
+        return 1
+
+    vals = chande_momentum(df, close_col=args.close_col, period=args.period)["cmo"].drop_nulls().to_list()
+    last = vals[-1]
+
+    def zone_of(v: float) -> str:
+        return "overbought" if v >= args.level else "oversold" if v <= -args.level else "neutral"
+
+    zone = zone_of(last)
+    cross_dir, cross_ago, _ = _last_cross(vals)
+    result = {
+        "n_bars": df.height,
+        "cmo": last,
+        "zone": zone,
+        "bars_in_zone": _streak(vals, zone_of),
+        "momentum": "bullish" if last > 0 else "bearish" if last < 0 else "flat",
+        "last_zero_cross": cross_dir,
+        "bars_since_zero_cross": cross_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Chande Momentum Oscillator ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}   Levels: +/-{args.level:g}")
+    print(f"CMO: {last:+.1f}   Zone: {zone.upper()} ({result['bars_in_zone']} bars)")
+    cross = f"{cross_dir.upper()} {cross_ago} bars ago" if cross_dir else "none"
+    print(f"Momentum: {result['momentum'].upper()}   Zero cross: {cross}")
+    print()
+    return 0
+
+
+def cmd_ao(args: argparse.Namespace) -> int:
+    """Report the Awesome Oscillator: value, bar-color streak, zero cross and saucer setup.
+
+    A bullish saucer is AO above zero with two red bars followed by a green bar
+    (dip then resume); bearish is the mirror below zero.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import awesome_oscillator
+
+    if not 1 <= args.fast < args.slow:
+        print("Error: need 1 <= --fast < --slow")
+        return 1
+    df = _load_clean_ohlc(args, [args.high_col, args.low_col], args.slow + 3)
+    if df is None:
+        return 1
+
+    out = awesome_oscillator(df, high_col=args.high_col, low_col=args.low_col,
+                             fast=args.fast, slow=args.slow)
+    out = out.drop_nulls(["ao_delta"])
+    ao, delta = out["ao"].to_list(), out["ao_delta"].to_list()
+
+    def color_of(d: float) -> str:
+        return "green" if d > 0 else "red" if d < 0 else "flat"
+
+    color = color_of(delta[-1])
+    # ponytail: classic 3-bar saucer only (red, red, green above zero); no swing-based variants
+    d2, d1, d0 = delta[-3:]
+    saucer = None
+    if min(ao[-3:]) > 0 and d2 < 0 and d1 < 0 and d0 > 0:
+        saucer = "bullish"
+    elif max(ao[-3:]) < 0 and d2 > 0 and d1 > 0 and d0 < 0:
+        saucer = "bearish"
+    cross_dir, cross_ago, _ = _last_cross(ao)
+    result = {
+        "n_bars": df.height,
+        "ao": ao[-1],
+        "bar_color": color,
+        "color_streak": _streak(delta, color_of),
+        "momentum": "bullish" if ao[-1] > 0 else "bearish" if ao[-1] < 0 else "flat",
+        "saucer": saucer,
+        "last_zero_cross": cross_dir,
+        "bars_since_zero_cross": cross_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Awesome Oscillator ===\n")
+    print(f"Bars: {df.height}   Fast/Slow: {args.fast}/{args.slow}")
+    print(f"AO: {ao[-1]:+.4f}   Bar: {color.upper()} x{result['color_streak']}   "
+          f"Momentum: {result['momentum'].upper()}")
+    cross = f"{cross_dir.upper()} {cross_ago} bars ago" if cross_dir else "none"
+    print(f"Zero cross: {cross}   Saucer: {saucer.upper() if saucer else 'none'}")
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -12948,6 +13087,8 @@ COMMANDS = {
         "uo": cmd_uo,
         "fisher": cmd_fisher,
         "ppo": cmd_ppo,
+        "cmo": cmd_cmo,
+        "ao": cmd_ao,
         "confluence": cmd_confluence,
 }
 
