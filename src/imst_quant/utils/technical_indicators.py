@@ -1833,3 +1833,80 @@ def awesome_oscillator(
     mid = (pl.col(high_col).cast(pl.Float64) + pl.col(low_col).cast(pl.Float64)) / 2
     out = df.with_columns((mid.rolling_mean(fast) - mid.rolling_mean(slow)).alias("ao"))
     return out.with_columns(pl.col("ao").diff().alias("ao_delta"))
+
+
+def _wma(expr: pl.Expr, window: int) -> pl.Expr:
+    """Linearly weighted moving average (newest bar weight ``window``)."""
+    # ponytail: sum of shifted terms (O(window) exprs); polars rolling weights panic on nulls
+    total = window * (window + 1) / 2
+    acc = window * expr
+    for k in range(1, window):
+        acc = acc + (window - k) * expr.shift(k)  # '+' keeps warmup nulls (sum_horizontal fills 0)
+    return acc / total
+
+
+def hull_ma(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    period: int = 20,
+) -> pl.DataFrame:
+    """Hull Moving Average: low-lag trend line ``WMA(2*WMA(n/2) - WMA(n), sqrt(n))``.
+
+    Doubling the half-period WMA and subtracting the full one cancels most of
+    the lag, and the final ``sqrt(n)`` WMA smooths the result. ``hma_slope`` is
+    the bar-over-bar change; its sign flips mark trend turns.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Close column name.
+        period: Base window (>= 2).
+
+    Returns:
+        DataFrame with added ``hma`` and ``hma_slope``; null during warmup.
+
+    Example:
+        >>> hull_ma(pl.DataFrame({"close": [3.0] * 6}), period=4)["hma"].to_list()
+        [None, None, None, None, 3.0, 3.0]
+    """
+    if period < 2:
+        raise ValueError(f"period must be >= 2, got {period}")
+
+    c = pl.col(close_col).cast(pl.Float64)
+    raw = 2 * _wma(c, period // 2) - _wma(c, period)
+    out = df.with_columns(_wma(raw, max(int(period ** 0.5), 1)).alias("hma"))
+    return out.with_columns(pl.col("hma").diff().alias("hma_slope"))
+
+
+def coppock_curve(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    long_roc: int = 14,
+    short_roc: int = 11,
+    wma_period: int = 10,
+) -> pl.DataFrame:
+    """Coppock Curve: WMA of the sum of two rates of change (percent).
+
+    ``coppock = WMA(ROC(long_roc) + ROC(short_roc), wma_period)``. Built for
+    monthly bars as a long-horizon bottom finder: a turn up from below zero is
+    the classic buy signal.
+
+    Args:
+        df: DataFrame with a close column, oldest first, prices > 0.
+        close_col: Close column name.
+        long_roc, short_roc: ROC lookbacks (>= 1).
+        wma_period: Smoothing window (>= 1).
+
+    Returns:
+        DataFrame with added ``coppock``; null during warmup.
+
+    Example:
+        >>> df = pl.DataFrame({"close": [5.0] * 5})
+        >>> coppock_curve(df, long_roc=2, short_roc=1, wma_period=2)["coppock"].to_list()
+        [None, None, None, 0.0, 0.0]
+    """
+    if min(long_roc, short_roc, wma_period) < 1:
+        raise ValueError("long_roc, short_roc and wma_period must be >= 1")
+
+    c = pl.col(close_col).cast(pl.Float64)
+    roc_sum = 100 * (c / c.shift(long_roc) - 1) + 100 * (c / c.shift(short_roc) - 1)
+    return df.with_columns(_wma(roc_sum, wma_period).alias("coppock"))

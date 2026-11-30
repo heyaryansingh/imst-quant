@@ -2554,6 +2554,28 @@ Examples:
     ao_parser.add_argument("--slow", type=int, default=34, help="Slow SMA window (default: 34)")
     ao_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- hma subcommand ---
+    hma_parser = subparsers.add_parser(
+        "hma",
+        help="Hull Moving Average: low-lag trend direction, slope-flip age, price distance",
+    )
+    hma_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    hma_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    hma_parser.add_argument("--period", type=int, default=20, help="Base window (default: 20)")
+    hma_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- coppock subcommand ---
+    cop_parser = subparsers.add_parser(
+        "coppock",
+        help="Coppock Curve: long-horizon momentum, latest turn and below-zero buy / above-zero sell turns",
+    )
+    cop_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    cop_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    cop_parser.add_argument("--long-roc", type=int, default=14, help="Long ROC lookback (default: 14)")
+    cop_parser.add_argument("--short-roc", type=int, default=11, help="Short ROC lookback (default: 11)")
+    cop_parser.add_argument("--wma", type=int, default=10, help="WMA smoothing window (default: 10)")
+    cop_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -11499,6 +11521,122 @@ def cmd_ao(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_hma(args: argparse.Namespace) -> int:
+    """Report the Hull Moving Average trend: slope direction, flip age, price distance.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import hull_ma
+
+    if args.period < 2:
+        print("Error: need --period >= 2")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.period + int(args.period ** 0.5) + 1)
+    if df is None:
+        return 1
+
+    out = hull_ma(df, close_col=args.close_col, period=args.period).drop_nulls(["hma_slope"])
+    hma, slope = out["hma"].to_list(), out["hma_slope"].to_list()
+    close = out[args.close_col][-1]
+    flip_dir, flip_ago, n_flips = _last_cross(slope)
+    result = {
+        "n_bars": df.height,
+        "hma": hma[-1],
+        "slope": slope[-1],
+        "trend": "up" if slope[-1] > 0 else "down" if slope[-1] < 0 else "flat",
+        "close": close,
+        "close_vs_hma_pct": (close - hma[-1]) / hma[-1] * 100 if hma[-1] else None,
+        "last_turn": flip_dir,
+        "bars_since_turn": flip_ago,
+        "turns": n_flips,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Hull Moving Average ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}   Turns: {n_flips}")
+    dist = result["close_vs_hma_pct"]
+    print(f"HMA: {hma[-1]:.4f}   Close: {close:.4f}   Distance: "
+          + (f"{dist:+.2f}%" if dist is not None else "n/a"))
+    turn = f"{flip_dir.upper()} {flip_ago} bars ago" if flip_dir else "none"
+    print(f"Trend: {result['trend'].upper()}   Last turn: {turn}")
+    print()
+    return 0
+
+
+def cmd_coppock(args: argparse.Namespace) -> int:
+    """Report the Coppock Curve and its latest turns.
+
+    A *buy* turn is the curve turning up while below zero; a *sell* turn is it
+    turning down while above zero. Turns are sign changes of the bar-over-bar
+    change, so a flat curve never turns.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import coppock_curve
+
+    if min(args.long_roc, args.short_roc, args.wma) < 1:
+        print("Error: --long-roc, --short-roc and --wma must be >= 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], max(args.long_roc, args.short_roc) + args.wma + 2)
+    if df is None:
+        return 1
+
+    vals = coppock_curve(df, close_col=args.close_col, long_roc=args.long_roc,
+                         short_roc=args.short_roc, wma_period=args.wma)["coppock"].drop_nulls().to_list()
+    deltas = [b - a for a, b in zip(vals, vals[1:])]
+    last_buy = last_sell = None
+    prev = 0
+    for i, d in enumerate(deltas):
+        sgn = (d > 0) - (d < 0)
+        if sgn and prev and sgn != prev:
+            level = vals[i]  # curve value at the turning point
+            if sgn > 0 and level < 0:
+                last_buy = len(deltas) - 1 - i
+            elif sgn < 0 and level > 0:
+                last_sell = len(deltas) - 1 - i
+        prev = sgn or prev
+    result = {
+        "n_bars": df.height,
+        "coppock": vals[-1],
+        "direction": "rising" if deltas[-1] > 0 else "falling" if deltas[-1] < 0 else "flat",
+        "momentum": "bullish" if vals[-1] > 0 else "bearish" if vals[-1] < 0 else "flat",
+        "bars_since_buy_turn": last_buy,
+        "bars_since_sell_turn": last_sell,
+        "signal": ("buy" if last_buy is not None and (last_sell is None or last_buy < last_sell)
+                   else "sell" if last_sell is not None else None),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    def ago(n):
+        return f"{n} bars ago" if n is not None else "none"
+
+    print("\n=== Coppock Curve ===\n")
+    print(f"Bars: {df.height}   ROC: {args.long_roc}/{args.short_roc}   WMA: {args.wma}")
+    print(f"Coppock: {vals[-1]:+.3f}   {result['direction'].upper()}   Momentum: {result['momentum'].upper()}")
+    print(f"Buy turn: {ago(last_buy)}   Sell turn: {ago(last_sell)}   "
+          f"Active signal: {(result['signal'] or 'none').upper()}")
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -13089,6 +13227,8 @@ COMMANDS = {
         "ppo": cmd_ppo,
         "cmo": cmd_cmo,
         "ao": cmd_ao,
+        "hma": cmd_hma,
+        "coppock": cmd_coppock,
         "confluence": cmd_confluence,
 }
 
