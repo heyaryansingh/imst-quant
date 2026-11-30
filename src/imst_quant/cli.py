@@ -2681,6 +2681,34 @@ Examples:
                            help="Bars for price vs A/D divergence check (default: 20)")
     co_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- klinger subcommand ---
+    kl_parser = subparsers.add_parser(
+        "klinger",
+        help="Klinger Volume Oscillator: trend-signed volume force vs its signal line",
+    )
+    kl_parser.add_argument("--data", required=True, help="Parquet file with high/low/close/volume columns")
+    kl_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    kl_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    kl_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    kl_parser.add_argument("--volume-col", default="volume", help="Volume column (default: volume)")
+    kl_parser.add_argument("--fast", type=int, default=34, help="Fast EMA span (default: 34)")
+    kl_parser.add_argument("--slow", type=int, default=55, help="Slow EMA span (default: 55)")
+    kl_parser.add_argument("--signal", type=int, default=13, help="Signal EMA span (default: 13)")
+    kl_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- rvgi subcommand ---
+    rv_parser = subparsers.add_parser(
+        "rvgi",
+        help="Relative Vigor Index: close-open vs range conviction with signal line",
+    )
+    rv_parser.add_argument("--data", required=True, help="Parquet file with open/high/low/close columns")
+    rv_parser.add_argument("--open-col", default="open", help="Open column (default: open)")
+    rv_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    rv_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    rv_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    rv_parser.add_argument("--period", type=int, default=10, help="SMA window (default: 10)")
+    rv_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -12194,6 +12222,105 @@ def cmd_chaikinosc(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_klinger(args: argparse.Namespace) -> int:
+    """Report the Klinger Volume Oscillator, its signal line and latest cross.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import klinger_oscillator
+
+    if not 1 <= args.fast < args.slow or args.signal < 1:
+        print("Error: need 1 <= --fast < --slow and --signal >= 1")
+        return 1
+    cols = [args.high_col, args.low_col, args.close_col, args.volume_col]
+    df = _load_clean_ohlc(args, cols, args.slow + args.signal)
+    if df is None:
+        return 1
+
+    out = klinger_oscillator(df, high_col=args.high_col, low_col=args.low_col,
+                             close_col=args.close_col, volume_col=args.volume_col,
+                             fast=args.fast, slow=args.slow, signal=args.signal)
+    kvo, sig = out["kvo"].to_list(), out["kvo_signal"].to_list()
+    cross_dir, cross_ago, _ = _last_cross([k - s for k, s in zip(kvo[args.slow:], sig[args.slow:])])
+    result = {
+        "n_bars": df.height,
+        "kvo": kvo[-1],
+        "signal": sig[-1],
+        "flow": "inflow" if kvo[-1] > 0 else "outflow" if kvo[-1] < 0 else "flat",
+        "above_signal": kvo[-1] > sig[-1],
+        "last_cross": cross_dir,
+        "bars_since_cross": cross_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Klinger Volume Oscillator ===\n")
+    print(f"Bars: {df.height}   Fast/Slow/Signal: {args.fast}/{args.slow}/{args.signal}")
+    print(f"KVO: {kvo[-1]:+,.0f}   Signal: {sig[-1]:+,.0f}   Flow: {result['flow'].upper()}")
+    print("Last KVO/signal cross: "
+          + (f"{cross_dir.upper()} {cross_ago} bars ago" if cross_dir else "none"))
+    print()
+    return 0
+
+
+def cmd_rvgi(args: argparse.Namespace) -> int:
+    """Report the Relative Vigor Index, its signal line and latest cross.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import relative_vigor_index
+
+    if args.period < 1:
+        print("Error: need --period >= 1")
+        return 1
+    cols = [args.open_col, args.high_col, args.low_col, args.close_col]
+    df = _load_clean_ohlc(args, cols, args.period + 8)
+    if df is None:
+        return 1
+
+    out = relative_vigor_index(df, open_col=args.open_col, high_col=args.high_col,
+                               low_col=args.low_col, close_col=args.close_col, period=args.period)
+    out = out.drop_nulls(["rvgi", "rvgi_signal"])
+    rv, sig = out["rvgi"].to_list(), out["rvgi_signal"].to_list()
+    cross_dir, cross_ago, _ = _last_cross([r - s for r, s in zip(rv, sig)])
+    zone = "bullish" if rv[-1] > 0 else "bearish" if rv[-1] < 0 else "neutral"
+    result = {
+        "n_bars": df.height,
+        "rvgi": rv[-1],
+        "signal": sig[-1],
+        "zone": zone,
+        "above_signal": rv[-1] > sig[-1],
+        "last_cross": cross_dir,
+        "bars_since_cross": cross_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Relative Vigor Index ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"RVGI: {rv[-1]:+.3f}   Signal: {sig[-1]:+.3f}   Zone: {zone.upper()}")
+    print("Last RVGI/signal cross: "
+          + (f"{cross_dir.upper()} {cross_ago} bars ago" if cross_dir else "none"))
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -13794,6 +13921,8 @@ COMMANDS = {
         "emv": cmd_emv,
         "stc": cmd_stc,
         "chaikinosc": cmd_chaikinosc,
+        "klinger": cmd_klinger,
+        "rvgi": cmd_rvgi,
         "confluence": cmd_confluence,
 }
 

@@ -2215,3 +2215,85 @@ def chaikin_oscillator(
     adl = pl.col("adl")
     return out.with_columns(
         (adl.ewm_mean(span=fast, adjust=False) - adl.ewm_mean(span=slow, adjust=False)).alias("chaikin_osc"))
+
+
+def klinger_oscillator(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    close_col: str = "close",
+    volume_col: str = "volume",
+    fast: int = 34,
+    slow: int = 55,
+    signal: int = 13,
+) -> pl.DataFrame:
+    """Klinger Volume Oscillator: EMA(fast) - EMA(slow) of trend-signed volume.
+
+    The volume force is ``volume * sign(hlc3 - hlc3[-1])`` (0 on the first bar
+    and when hlc3 is unchanged); ``kvo`` is the MACD-style gap between its two
+    EMAs and ``kvo_signal`` an EMA of ``kvo``.
+
+    Args:
+        df: OHLCV DataFrame, oldest first.
+        high_col, low_col, close_col, volume_col: Column names.
+        fast, slow: EMA spans with 1 <= fast < slow.
+        signal: Signal EMA span (>= 1).
+
+    Returns:
+        DataFrame with added ``kvo`` and ``kvo_signal``.
+
+    Example:
+        >>> df = pl.DataFrame({"high": [2.0, 3.0, 4.0], "low": [1.0, 2.0, 3.0],
+        ...                    "close": [1.5, 2.5, 3.5], "volume": [10.0] * 3})
+        >>> klinger_oscillator(df, fast=1, slow=2, signal=1)["kvo"].round(2).to_list()
+        [0.0, 3.33, 1.11]
+    """
+    if not 1 <= fast < slow or signal < 1:
+        raise ValueError("need 1 <= fast < slow and signal >= 1")
+
+    hlc = sum(pl.col(c).cast(pl.Float64) for c in (high_col, low_col, close_col)) / 3
+    vf = (hlc - hlc.shift(1)).sign().fill_null(0.0) * pl.col(volume_col).cast(pl.Float64)
+    out = df.with_columns((vf.ewm_mean(span=fast, adjust=False) - vf.ewm_mean(span=slow, adjust=False)).alias("kvo"))
+    return out.with_columns(pl.col("kvo").ewm_mean(span=signal, adjust=False).alias("kvo_signal"))
+
+
+def relative_vigor_index(
+    df: pl.DataFrame,
+    open_col: str = "open",
+    high_col: str = "high",
+    low_col: str = "low",
+    close_col: str = "close",
+    period: int = 10,
+) -> pl.DataFrame:
+    """Relative Vigor Index: closes tend to finish near highs in uptrends.
+
+    ``rvgi = SMA(w(close - open), period) / SMA(w(high - low), period)`` where
+    ``w`` is the 1-2-2-1 weighted average over the last four bars (0 when the
+    range sum is zero); ``rvgi_signal`` applies the same 1-2-2-1 weighting to
+    ``rvgi``.
+
+    Args:
+        df: OHLC DataFrame, oldest first.
+        open_col, high_col, low_col, close_col: Column names.
+        period: SMA window (>= 1).
+
+    Returns:
+        DataFrame with added ``rvgi`` and ``rvgi_signal``; null during warmup.
+
+    Example:
+        >>> df = pl.DataFrame({"open": [1.0] * 10, "high": [3.0] * 10,
+        ...                    "low": [1.0] * 10, "close": [2.0] * 10})
+        >>> r = relative_vigor_index(df, period=2)
+        >>> [r["rvgi"][-1], r["rvgi_signal"][-1]]
+        [0.5, 0.5]
+    """
+    if period < 1:
+        raise ValueError(f"period must be >= 1, got {period}")
+
+    def w(x: pl.Expr) -> pl.Expr:
+        return (x + 2 * x.shift(1) + 2 * x.shift(2) + x.shift(3)) / 6
+
+    o, h, lo, c = (pl.col(x).cast(pl.Float64) for x in (open_col, high_col, low_col, close_col))
+    num, den = w(c - o).rolling_mean(period), w(h - lo).rolling_mean(period)
+    out = df.with_columns(_safe_ratio(num, den, 0.0).alias("rvgi"))
+    return out.with_columns(w(pl.col("rvgi")).alias("rvgi_signal"))
