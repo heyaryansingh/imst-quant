@@ -2576,6 +2576,34 @@ Examples:
     cop_parser.add_argument("--wma", type=int, default=10, help="WMA smoothing window (default: 10)")
     cop_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- kst subcommand ---
+    kst_parser = subparsers.add_parser(
+        "kst",
+        help="Know Sure Thing: weighted multi-cycle ROC momentum, zero and signal crosses",
+    )
+    kst_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    kst_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    kst_parser.add_argument("--roc", type=int, nargs=4, default=[10, 15, 20, 30],
+                            metavar="N", help="Four ROC lookbacks (default: 10 15 20 30)")
+    kst_parser.add_argument("--sma", type=int, nargs=4, default=[10, 10, 10, 15],
+                            metavar="N", help="Four ROC smoothing windows (default: 10 10 10 15)")
+    kst_parser.add_argument("--signal", type=int, default=9, help="Signal SMA window (default: 9)")
+    kst_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- massindex subcommand ---
+    mi_parser = subparsers.add_parser(
+        "massindex",
+        help="Mass Index: range expansion and reversal-bulge detection (above setup, back below trigger)",
+    )
+    mi_parser.add_argument("--data", required=True, help="Parquet file with high/low columns")
+    mi_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    mi_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    mi_parser.add_argument("--ema", type=int, default=9, help="EMA span (default: 9)")
+    mi_parser.add_argument("--sum", type=int, default=25, help="Summation window (default: 25)")
+    mi_parser.add_argument("--setup", type=float, default=27.0, help="Bulge setup level (default: 27)")
+    mi_parser.add_argument("--trigger", type=float, default=26.5, help="Bulge trigger level (default: 26.5)")
+    mi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -11637,6 +11665,115 @@ def cmd_coppock(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_kst(args: argparse.Namespace) -> int:
+    """Report the Know Sure Thing oscillator, its signal line and latest crosses.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import know_sure_thing
+
+    if min(*args.roc, *args.sma, args.signal) < 1:
+        print("Error: all --roc, --sma and --signal values must be >= 1")
+        return 1
+    warmup = max(r + s for r, s in zip(args.roc, args.sma)) + args.signal
+    df = _load_clean_ohlc(args, [args.close_col], warmup + 1)
+    if df is None:
+        return 1
+
+    out = know_sure_thing(df, close_col=args.close_col, roc_periods=tuple(args.roc),
+                          sma_periods=tuple(args.sma), signal=args.signal).drop_nulls(["kst_signal"])
+    kst, sig = out["kst"].to_list(), out["kst_signal"].to_list()
+    gap = [a - b for a, b in zip(kst, sig)]
+    zero_dir, zero_ago, _ = _last_cross(kst)
+    sig_dir, sig_ago, _ = _last_cross(gap)
+    result = {
+        "n_bars": df.height,
+        "kst": kst[-1],
+        "signal": sig[-1],
+        "momentum": "bullish" if kst[-1] > 0 else "bearish" if kst[-1] < 0 else "flat",
+        "above_signal": gap[-1] > 0,
+        "last_zero_cross": zero_dir,
+        "bars_since_zero_cross": zero_ago,
+        "last_signal_cross": sig_dir,
+        "bars_since_signal_cross": sig_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    def since(d, ago):
+        return f"{d.upper()} {ago} bars ago" if d else "none"
+
+    print("\n=== Know Sure Thing ===\n")
+    print(f"Bars: {df.height}   ROC: {args.roc}   SMA: {args.sma}   Signal: {args.signal}")
+    print(f"KST: {kst[-1]:+.3f}   Signal: {sig[-1]:+.3f}   Momentum: {result['momentum'].upper()}")
+    print(f"Zero cross: {since(zero_dir, zero_ago)}   Signal cross: {since(sig_dir, sig_ago)}")
+    print()
+    return 0
+
+
+def cmd_massindex(args: argparse.Namespace) -> int:
+    """Report the Mass Index and the most recent reversal bulge.
+
+    A bulge *sets up* when the index closes above ``--setup`` and *triggers*
+    on the first later close back below ``--trigger``. The Mass Index has no
+    direction: a trigger warns the current trend may reverse.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import mass_index
+
+    if args.ema < 1 or args.sum < 1 or args.trigger >= args.setup:
+        print("Error: need --ema >= 1, --sum >= 1 and --trigger < --setup")
+        return 1
+    df = _load_clean_ohlc(args, [args.high_col, args.low_col], args.sum + 1)
+    if df is None:
+        return 1
+
+    vals = mass_index(df, high_col=args.high_col, low_col=args.low_col,
+                      ema_period=args.ema, sum_period=args.sum)["mass_index"].drop_nulls().to_list()
+    armed, last_trigger, n_triggers = False, None, 0
+    for i, v in enumerate(vals):
+        if v > args.setup:
+            armed = True
+        elif armed and v < args.trigger:
+            armed, last_trigger, n_triggers = False, i, n_triggers + 1
+    state = "setup" if armed else "neutral"
+    result = {
+        "n_bars": df.height,
+        "mass_index": vals[-1],
+        "state": state,
+        "bulge_triggers": n_triggers,
+        "bars_since_trigger": len(vals) - 1 - last_trigger if last_trigger is not None else None,
+        "max_recent": max(vals[-args.sum:]),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Mass Index ===\n")
+    print(f"Bars: {df.height}   EMA/Sum: {args.ema}/{args.sum}   Setup/Trigger: {args.setup:g}/{args.trigger:g}")
+    print(f"Mass Index: {vals[-1]:.2f}   Recent max: {result['max_recent']:.2f}   State: {state.upper()}")
+    ago = result["bars_since_trigger"]
+    print(f"Reversal bulges: {n_triggers}   Last trigger: " + (f"{ago} bars ago" if ago is not None else "none"))
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -13229,6 +13366,8 @@ COMMANDS = {
         "ao": cmd_ao,
         "hma": cmd_hma,
         "coppock": cmd_coppock,
+        "kst": cmd_kst,
+        "massindex": cmd_massindex,
         "confluence": cmd_confluence,
 }
 

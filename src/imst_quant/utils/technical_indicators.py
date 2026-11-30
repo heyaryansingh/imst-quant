@@ -1910,3 +1910,81 @@ def coppock_curve(
     c = pl.col(close_col).cast(pl.Float64)
     roc_sum = 100 * (c / c.shift(long_roc) - 1) + 100 * (c / c.shift(short_roc) - 1)
     return df.with_columns(_wma(roc_sum, wma_period).alias("coppock"))
+
+
+def know_sure_thing(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    roc_periods: tuple = (10, 15, 20, 30),
+    sma_periods: tuple = (10, 10, 10, 15),
+    signal: int = 9,
+) -> pl.DataFrame:
+    """Pring's Know Sure Thing: weighted sum of four smoothed rates of change.
+
+    ``kst = sum_i (i + 1) * SMA(ROC(roc_periods[i]), sma_periods[i])`` with
+    weights 1..4, so longer cycles count more; ``kst_signal = SMA(kst, signal)``.
+    Zero-line and signal-line crosses are the trade cues.
+
+    Args:
+        df: DataFrame with a close column, oldest first, prices > 0.
+        close_col: Close column name.
+        roc_periods, sma_periods: Four lookbacks each (all >= 1).
+        signal: Signal SMA window (>= 1).
+
+    Returns:
+        DataFrame with added ``kst`` and ``kst_signal``; null during warmup.
+
+    Example:
+        >>> df = pl.DataFrame({"close": [5.0] * 4})
+        >>> know_sure_thing(df, roc_periods=(1,) * 4, sma_periods=(1,) * 4, signal=1)["kst"].to_list()
+        [None, 0.0, 0.0, 0.0]
+    """
+    if len(roc_periods) != 4 or len(sma_periods) != 4:
+        raise ValueError("roc_periods and sma_periods need exactly 4 values")
+    if min(*roc_periods, *sma_periods, signal) < 1:
+        raise ValueError("all periods must be >= 1")
+
+    c = pl.col(close_col).cast(pl.Float64)
+    kst = sum(
+        (i + 1) * (100 * (c / c.shift(r) - 1)).rolling_mean(s)
+        for i, (r, s) in enumerate(zip(roc_periods, sma_periods))
+    )
+    out = df.with_columns(kst.alias("kst"))
+    return out.with_columns(pl.col("kst").rolling_mean(signal).alias("kst_signal"))
+
+
+def mass_index(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    ema_period: int = 9,
+    sum_period: int = 25,
+) -> pl.DataFrame:
+    """Dorsey's Mass Index: range-expansion gauge that flags trend reversals.
+
+    ``ratio = EMA(high - low) / EMA(EMA(high - low))`` and ``mass_index`` is
+    its ``sum_period`` rolling sum. A "reversal bulge" is the index rising above
+    27 then falling back below 26.5. Zero-range bars give ratio 1 (neutral),
+    so a flat market sits at exactly ``sum_period``.
+
+    Args:
+        df: DataFrame with high/low, oldest first.
+        high_col, low_col: Column names.
+        ema_period: EMA span (>= 1).
+        sum_period: Summation window (>= 1).
+
+    Returns:
+        DataFrame with added ``mass_index``; null during warmup.
+
+    Example:
+        >>> df = pl.DataFrame({"high": [2.0] * 3, "low": [2.0] * 3})
+        >>> mass_index(df, ema_period=2, sum_period=2)["mass_index"].to_list()
+        [None, 2.0, 2.0]
+    """
+    if ema_period < 1 or sum_period < 1:
+        raise ValueError("ema_period and sum_period must be >= 1")
+
+    rng = pl.col(high_col).cast(pl.Float64) - pl.col(low_col).cast(pl.Float64)
+    e1 = rng.ewm_mean(span=ema_period, adjust=False)
+    ratio = _safe_ratio(e1, e1.ewm_mean(span=ema_period, adjust=False), 1.0)
+    return df.with_columns(ratio.rolling_sum(sum_period).alias("mass_index"))
