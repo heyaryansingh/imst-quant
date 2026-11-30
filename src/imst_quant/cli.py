@@ -2628,6 +2628,31 @@ Examples:
     dpo_parser.add_argument("--period", type=int, default=20, help="SMA window (default: 20)")
     dpo_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- force subcommand ---
+    force_parser = subparsers.add_parser(
+        "force",
+        help="Elder Force Index: trend control and counter-trend pullback setups",
+    )
+    force_parser.add_argument("--data", required=True, help="Parquet file with close/volume columns")
+    force_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    force_parser.add_argument("--volume-col", default="volume", help="Volume column (default: volume)")
+    force_parser.add_argument("--short", type=int, default=2, help="Short EMA span (default: 2)")
+    force_parser.add_argument("--long", type=int, default=13, help="Long EMA span (default: 13)")
+    force_parser.add_argument("--trend", type=int, default=22, help="Price trend EMA span (default: 22)")
+    force_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- emv subcommand ---
+    emv_parser = subparsers.add_parser(
+        "emv",
+        help="Ease of Movement: price distance per unit volume, zero crosses and effort regime",
+    )
+    emv_parser.add_argument("--data", required=True, help="Parquet file with high/low/volume columns")
+    emv_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    emv_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    emv_parser.add_argument("--volume-col", default="volume", help="Volume column (default: volume)")
+    emv_parser.add_argument("--period", type=int, default=14, help="SMA window (default: 14)")
+    emv_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -11914,6 +11939,123 @@ def cmd_dpo(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_force(args: argparse.Namespace) -> int:
+    """Report Elder's Force Index and any counter-trend pullback setup.
+
+    A *buy setup* is a rising price trend (trend EMA up) while the short Force
+    Index is negative (a volume-confirmed dip); a *sell setup* mirrors it.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    import polars as pl
+
+    from imst_quant.utils.technical_indicators import force_index
+
+    if min(args.short, args.long, args.trend) < 1 or args.short >= args.long:
+        print("Error: need 1 <= --short < --long and --trend >= 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col, args.volume_col], 2 * max(args.long, args.trend))
+    if df is None:
+        return 1
+
+    out = force_index(df, close_col=args.close_col, volume_col=args.volume_col,
+                      short=args.short, long=args.long)
+    out = out.with_columns(pl.col(args.close_col).ewm_mean(span=args.trend, adjust=False).alias("_t"))
+    out = out.drop_nulls(["fi_long"])
+    fs, fl, trend = out["fi_short"].to_list(), out["fi_long"].to_list(), out["_t"].to_list()
+    trend_up = trend[-1] > trend[-2]
+    setup = ("buy" if trend_up and fs[-1] < 0 else
+             "sell" if not trend_up and fs[-1] > 0 else None)
+    # scale-free strength: latest long FI vs mean |long FI|
+    mean_abs = sum(abs(v) for v in fl) / len(fl)
+    zero_dir, zero_ago, _ = _last_cross(fl)
+    result = {
+        "n_bars": df.height,
+        "fi_short": fs[-1],
+        "fi_long": fl[-1],
+        "control": "bulls" if fl[-1] > 0 else "bears" if fl[-1] < 0 else "none",
+        "relative_strength": fl[-1] / mean_abs if mean_abs else 0.0,
+        "trend": "up" if trend_up else "down",
+        "setup": setup,
+        "last_zero_cross": zero_dir,
+        "bars_since_zero_cross": zero_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Elder Force Index ===\n")
+    print(f"Bars: {df.height}   Short/Long: {args.short}/{args.long}   Trend EMA: {args.trend}")
+    print(f"FI short: {fs[-1]:+,.0f}   FI long: {fl[-1]:+,.0f} "
+          f"({result['relative_strength']:+.2f}x avg)   Control: {result['control'].upper()}")
+    print(f"Trend: {result['trend'].upper()}   Setup: {(setup or 'none').upper()}   Zero cross: "
+          + (f"{zero_dir.upper()} {zero_ago} bars ago" if zero_dir else "none"))
+    print()
+    return 0
+
+
+def cmd_emv(args: argparse.Namespace) -> int:
+    """Report Ease of Movement, its zero crosses and the current effort regime.
+
+    The regime compares ``|emv_sma|`` to its own history: below the 25th
+    percentile is ``heavy`` (big volume, little movement - often before a
+    turn), otherwise ``easy_up``/``easy_down`` by sign.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    import numpy as np
+
+    from imst_quant.utils.technical_indicators import ease_of_movement
+
+    if args.period < 1:
+        print("Error: --period must be >= 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.high_col, args.low_col, args.volume_col], args.period + 2)
+    if df is None:
+        return 1
+
+    vals = ease_of_movement(df, high_col=args.high_col, low_col=args.low_col,
+                            volume_col=args.volume_col, period=args.period)["emv_sma"].drop_nulls().to_list()
+    mags = np.abs(vals)
+    pct = float((mags < mags[-1]).mean() * 100)
+    regime = ("heavy" if pct < 25 or vals[-1] == 0 else
+              "easy_up" if vals[-1] > 0 else "easy_down")
+    zero_dir, zero_ago, n_cross = _last_cross(vals)
+    result = {
+        "n_bars": df.height,
+        "emv_sma": vals[-1],
+        "magnitude_percentile": pct,
+        "regime": regime,
+        "zero_crosses": n_cross,
+        "last_zero_cross": zero_dir,
+        "bars_since_zero_cross": zero_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Ease of Movement ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"EMV SMA: {vals[-1]:+.4g}   Magnitude pctile: {pct:.0f}   Regime: {regime.upper()}")
+    print("Zero cross: " + (f"{zero_dir.upper()} {zero_ago} bars ago" if zero_dir else "none"))
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -13510,6 +13652,8 @@ COMMANDS = {
         "massindex": cmd_massindex,
         "tsi": cmd_tsi,
         "dpo": cmd_dpo,
+        "force": cmd_force,
+        "emv": cmd_emv,
         "confluence": cmd_confluence,
 }
 

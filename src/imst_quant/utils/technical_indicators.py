@@ -2058,3 +2058,81 @@ def detrended_price_oscillator(
 
     c = pl.col(close_col).cast(pl.Float64)
     return df.with_columns((c.shift(period // 2 + 1) - c.rolling_mean(period)).alias("dpo"))
+
+
+def force_index(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    volume_col: str = "volume",
+    short: int = 2,
+    long: int = 13,
+) -> pl.DataFrame:
+    """Elder's Force Index: price change times volume, EMA-smoothed.
+
+    ``raw = (close - close.shift(1)) * volume``; ``fi_short`` and ``fi_long``
+    are its EMAs. ``fi_long`` gauges who controls the trend (bulls > 0, bears
+    < 0); ``fi_short`` dipping against the trend marks pullback entries.
+
+    Args:
+        df: DataFrame with close/volume, oldest first.
+        close_col, volume_col: Column names.
+        short, long: EMA spans (>= 1).
+
+    Returns:
+        DataFrame with added ``fi_short`` and ``fi_long``; null on the first row.
+
+    Example:
+        >>> df = pl.DataFrame({"close": [1.0, 2, 3], "volume": [10.0, 10, 10]})
+        >>> force_index(df, short=1, long=1)["fi_long"].to_list()
+        [None, 10.0, 10.0]
+    """
+    if short < 1 or long < 1:
+        raise ValueError("short and long must be >= 1")
+
+    raw = pl.col(close_col).cast(pl.Float64).diff() * pl.col(volume_col).cast(pl.Float64)
+    return df.with_columns(
+        raw.ewm_mean(span=short, adjust=False).alias("fi_short"),
+        raw.ewm_mean(span=long, adjust=False).alias("fi_long"),
+    )
+
+
+def ease_of_movement(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    volume_col: str = "volume",
+    period: int = 14,
+    scale: float = 1e6,
+) -> pl.DataFrame:
+    """Arms' Ease of Movement: how far price moves per unit of volume.
+
+    ``emv = scale * (mid - mid.shift(1)) * (high - low) / volume`` with
+    ``mid = (high + low) / 2``; ``emv_sma`` is its ``period`` SMA. Large
+    positive values mean price rises easily on light volume; near zero means
+    heavy volume is needed to move it. Zero-volume bars give 0, not inf.
+
+    Args:
+        df: DataFrame with high/low/volume, oldest first.
+        high_col, low_col, volume_col: Column names.
+        period: SMA window (>= 1).
+        scale: Volume scaling constant (> 0); only affects magnitude.
+
+    Returns:
+        DataFrame with added ``emv`` and ``emv_sma``; null during warmup.
+
+    Example:
+        >>> df = pl.DataFrame({"high": [2.0, 3, 4], "low": [1.0, 2, 3], "volume": [1e6] * 3})
+        >>> ease_of_movement(df, period=1)["emv"].to_list()
+        [None, 1.0, 1.0]
+    """
+    if period < 1 or scale <= 0:
+        raise ValueError("need period >= 1 and scale > 0")
+
+    h, lo = pl.col(high_col).cast(pl.Float64), pl.col(low_col).cast(pl.Float64)
+    mid = (h + lo) / 2
+    num = scale * mid.diff() * (h - lo)
+    # _safe_ratio's fallback would mask the first-row null on zero volume
+    emv = pl.when(num.is_null()).then(None).otherwise(
+        _safe_ratio(num, pl.col(volume_col).cast(pl.Float64), 0.0))
+    out = df.with_columns(emv.alias("emv"))
+    return out.with_columns(pl.col("emv").rolling_mean(period).alias("emv_sma"))
