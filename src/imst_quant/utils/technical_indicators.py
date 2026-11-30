@@ -2364,3 +2364,70 @@ def volume_indices(
     return out.with_columns(
         pl.col("nvi").ewm_mean(span=signal, adjust=False).alias("nvi_signal"),
         pl.col("pvi").ewm_mean(span=signal, adjust=False).alias("pvi_signal"))
+
+
+def qstick(
+    df: pl.DataFrame,
+    open_col: str = "open",
+    close_col: str = "close",
+    period: int = 8,
+) -> pl.DataFrame:
+    """Qstick: simple moving average of the candle body ``close - open``.
+
+    Positive means closes have been finishing above opens (buying pressure),
+    negative the reverse; the zero line separates the two regimes.
+
+    Args:
+        df: DataFrame with open and close columns, oldest first.
+        open_col, close_col: Column names.
+        period: SMA window (>= 1).
+
+    Returns:
+        DataFrame with added ``qstick``; null during warmup.
+
+    Example:
+        >>> df = pl.DataFrame({"open": [1.0] * 3, "close": [2.0] * 3})
+        >>> qstick(df, period=2)["qstick"].to_list()
+        [None, 1.0, 1.0]
+    """
+    if period < 1:
+        raise ValueError(f"period must be >= 1, got {period}")
+
+    body = pl.col(close_col).cast(pl.Float64) - pl.col(open_col).cast(pl.Float64)
+    return df.with_columns(body.rolling_mean(period).alias("qstick"))
+
+
+def balance_of_power(
+    df: pl.DataFrame,
+    open_col: str = "open",
+    high_col: str = "high",
+    low_col: str = "low",
+    close_col: str = "close",
+    period: int = 14,
+) -> pl.DataFrame:
+    """Balance of Power: who closes the bar, bulls or bears, in [-1, 1].
+
+    ``raw = (close - open) / (high - low)`` (0 on zero-range bars) and
+    ``bop = SMA(raw, period)``. Positive means buyers are pushing closes away
+    from opens.
+
+    Args:
+        df: OHLC DataFrame, oldest first.
+        open_col, high_col, low_col, close_col: Column names.
+        period: SMA window (>= 1).
+
+    Returns:
+        DataFrame with added ``bop_raw`` and ``bop``; ``bop`` null during warmup.
+
+    Example:
+        >>> df = pl.DataFrame({"open": [1.0] * 3, "high": [3.0] * 3,
+        ...                    "low": [1.0] * 3, "close": [2.0] * 3})
+        >>> balance_of_power(df, period=2)["bop"].to_list()
+        [None, 0.5, 0.5]
+    """
+    if period < 1:
+        raise ValueError(f"period must be >= 1, got {period}")
+
+    o, h, lo, c = (pl.col(x).cast(pl.Float64) for x in (open_col, high_col, low_col, close_col))
+    out = df.with_columns(_safe_ratio(c - o, h - lo, 0.0).alias("bop_raw"))
+    return out.with_columns(pl.col("bop_raw").rolling_mean(period).alias("bop"))

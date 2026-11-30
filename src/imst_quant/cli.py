@@ -2732,6 +2732,30 @@ Examples:
     nvi_parser.add_argument("--signal", type=int, default=255, help="Signal EMA span (default: 255)")
     nvi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- qstick subcommand ---
+    qs_parser = subparsers.add_parser(
+        "qstick",
+        help="Qstick: average candle body, buying vs selling pressure and zero crosses",
+    )
+    qs_parser.add_argument("--data", required=True, help="Parquet file with open and close columns")
+    qs_parser.add_argument("--open-col", default="open", help="Open column (default: open)")
+    qs_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    qs_parser.add_argument("--period", type=int, default=8, help="SMA window (default: 8)")
+    qs_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- bop subcommand ---
+    bop_parser = subparsers.add_parser(
+        "bop",
+        help="Balance of Power: bulls vs bears control of each bar, smoothed",
+    )
+    bop_parser.add_argument("--data", required=True, help="Parquet file with open/high/low/close columns")
+    bop_parser.add_argument("--open-col", default="open", help="Open column (default: open)")
+    bop_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    bop_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    bop_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    bop_parser.add_argument("--period", type=int, default=14, help="SMA window (default: 14)")
+    bop_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -12448,6 +12472,101 @@ def cmd_nvi(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_qstick(args: argparse.Namespace) -> int:
+    """Report Qstick, how long its sign has held and the latest zero cross.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import qstick
+
+    if args.period < 1:
+        print("Error: need --period >= 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.open_col, args.close_col], args.period + 2)
+    if df is None:
+        return 1
+
+    vals = qstick(df, open_col=args.open_col, close_col=args.close_col,
+                  period=args.period)["qstick"].drop_nulls().to_list()
+    streak = 1
+    while streak < len(vals) and (vals[-1 - streak] > 0) == (vals[-1] > 0):
+        streak += 1
+    zero_dir, zero_ago, _ = _last_cross(vals)
+    result = {
+        "n_bars": df.height,
+        "qstick": vals[-1],
+        "pressure": "buying" if vals[-1] > 0 else "selling" if vals[-1] < 0 else "flat",
+        "sign_streak": streak,
+        "last_zero_cross": zero_dir,
+        "bars_since_zero_cross": zero_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Qstick ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"Qstick: {vals[-1]:+.4f}   Pressure: {result['pressure'].upper()}   "
+          f"Same side for {streak} bars")
+    print("Zero cross: " + (f"{zero_dir.upper()} {zero_ago} bars ago" if zero_dir else "none"))
+    print()
+    return 0
+
+
+def cmd_bop(args: argparse.Namespace) -> int:
+    """Report the Balance of Power, who controls the bars and for how long.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import balance_of_power
+
+    if args.period < 1:
+        print("Error: need --period >= 1")
+        return 1
+    cols = [args.open_col, args.high_col, args.low_col, args.close_col]
+    df = _load_clean_ohlc(args, cols, args.period + 2)
+    if df is None:
+        return 1
+
+    vals = balance_of_power(df, open_col=args.open_col, high_col=args.high_col,
+                            low_col=args.low_col, close_col=args.close_col,
+                            period=args.period)["bop"].drop_nulls().to_list()
+    streak = 1
+    while streak < len(vals) and (vals[-1 - streak] > 0) == (vals[-1] > 0):
+        streak += 1
+    result = {
+        "n_bars": df.height,
+        "bop": vals[-1],
+        "control": "bulls" if vals[-1] > 0 else "bears" if vals[-1] < 0 else "balanced",
+        "control_streak": streak,
+        "rising": vals[-1] > vals[-2] if len(vals) > 1 else None,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Balance of Power ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"BOP: {vals[-1]:+.3f}   Control: {result['control'].upper()} for {streak} bars   "
+          f"Rising: {result['rising']}")
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -14052,6 +14171,8 @@ COMMANDS = {
         "rvgi": cmd_rvgi,
         "pvt": cmd_pvt,
         "nvi": cmd_nvi,
+        "qstick": cmd_qstick,
+        "bop": cmd_bop,
         "confluence": cmd_confluence,
 }
 
