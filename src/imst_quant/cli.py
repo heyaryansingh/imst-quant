@@ -2653,6 +2653,34 @@ Examples:
     emv_parser.add_argument("--period", type=int, default=14, help="SMA window (default: 14)")
     emv_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- stc subcommand ---
+    stc_parser = subparsers.add_parser(
+        "stc",
+        help="Schaff Trend Cycle: fast MACD-stochastic trend turns through 25/75",
+    )
+    stc_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    stc_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    stc_parser.add_argument("--fast", type=int, default=23, help="Fast EMA span (default: 23)")
+    stc_parser.add_argument("--slow", type=int, default=50, help="Slow EMA span (default: 50)")
+    stc_parser.add_argument("--cycle", type=int, default=10, help="Stochastic lookback (default: 10)")
+    stc_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- chaikinosc subcommand ---
+    co_parser = subparsers.add_parser(
+        "chaikinosc",
+        help="Chaikin Oscillator: A/D line momentum and price/volume divergence",
+    )
+    co_parser.add_argument("--data", required=True, help="Parquet file with high/low/close/volume columns")
+    co_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    co_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    co_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    co_parser.add_argument("--volume-col", default="volume", help="Volume column (default: volume)")
+    co_parser.add_argument("--fast", type=int, default=3, help="Fast EMA span (default: 3)")
+    co_parser.add_argument("--slow", type=int, default=10, help="Slow EMA span (default: 10)")
+    co_parser.add_argument("--lookback", type=int, default=20,
+                           help="Bars for price vs A/D divergence check (default: 20)")
+    co_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -12056,6 +12084,116 @@ def cmd_emv(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_stc(args: argparse.Namespace) -> int:
+    """Report the Schaff Trend Cycle, its zone and the latest 25/75 crossings.
+
+    A *buy* is STC crossing up through 25, a *sell* crossing down through 75.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import schaff_trend_cycle
+
+    if not 1 <= args.fast < args.slow or args.cycle < 2:
+        print("Error: need 1 <= --fast < --slow and --cycle >= 2")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.slow + 2 * args.cycle)
+    if df is None:
+        return 1
+
+    vals = schaff_trend_cycle(df, close_col=args.close_col, fast=args.fast, slow=args.slow,
+                              cycle=args.cycle)["stc"].drop_nulls().to_list()
+    last_signal, last_i = None, None
+    for i in range(1, len(vals)):
+        if vals[i - 1] <= 25 < vals[i]:
+            last_signal, last_i = "buy", i
+        elif vals[i - 1] >= 75 > vals[i]:
+            last_signal, last_i = "sell", i
+    zone = "overbought" if vals[-1] > 75 else "oversold" if vals[-1] < 25 else "neutral"
+    result = {
+        "n_bars": df.height,
+        "stc": vals[-1],
+        "zone": zone,
+        "rising": vals[-1] > vals[-2] if len(vals) > 1 else None,
+        "last_signal": last_signal,
+        "bars_since_signal": len(vals) - 1 - last_i if last_i is not None else None,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Schaff Trend Cycle ===\n")
+    print(f"Bars: {df.height}   Fast/Slow/Cycle: {args.fast}/{args.slow}/{args.cycle}")
+    print(f"STC: {vals[-1]:.1f}   Zone: {zone.upper()}   Rising: {result['rising']}")
+    ago = result["bars_since_signal"]
+    print("Last signal: " + (f"{last_signal.upper()} {ago} bars ago" if last_signal else "none"))
+    print()
+    return 0
+
+
+def cmd_chaikinosc(args: argparse.Namespace) -> int:
+    """Report the Chaikin Oscillator and any price vs A/D-line divergence.
+
+    Divergence compares the sign of the price change and the A/D-line change
+    over ``--lookback`` bars: price up / A/D down is *bearish* (rally on
+    distribution), price down / A/D up is *bullish* (selloff on accumulation).
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import chaikin_oscillator
+
+    if not 1 <= args.fast < args.slow or args.lookback < 1:
+        print("Error: need 1 <= --fast < --slow and --lookback >= 1")
+        return 1
+    cols = [args.high_col, args.low_col, args.close_col, args.volume_col]
+    df = _load_clean_ohlc(args, cols, max(2 * args.slow, args.lookback + 1))
+    if df is None:
+        return 1
+
+    out = chaikin_oscillator(df, high_col=args.high_col, low_col=args.low_col,
+                             close_col=args.close_col, volume_col=args.volume_col,
+                             fast=args.fast, slow=args.slow)
+    osc, adl, close = out["chaikin_osc"].to_list(), out["adl"].to_list(), out[args.close_col].to_list()
+    k = args.lookback
+    d_px, d_adl = close[-1] - close[-1 - k], adl[-1] - adl[-1 - k]
+    divergence = ("bearish" if d_px > 0 and d_adl < 0 else
+                  "bullish" if d_px < 0 and d_adl > 0 else None)
+    zero_dir, zero_ago, _ = _last_cross(osc[args.slow:])
+    result = {
+        "n_bars": df.height,
+        "chaikin_osc": osc[-1],
+        "flow": "accumulation" if osc[-1] > 0 else "distribution" if osc[-1] < 0 else "flat",
+        "rising": osc[-1] > osc[-2],
+        "divergence": divergence,
+        "last_zero_cross": zero_dir,
+        "bars_since_zero_cross": zero_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Chaikin Oscillator ===\n")
+    print(f"Bars: {df.height}   Fast/Slow: {args.fast}/{args.slow}   Divergence lookback: {k}")
+    print(f"Oscillator: {osc[-1]:+,.0f}   Flow: {result['flow'].upper()}   Rising: {result['rising']}")
+    print(f"Divergence: {(divergence or 'none').upper()}   Zero cross: "
+          + (f"{zero_dir.upper()} {zero_ago} bars ago" if zero_dir else "none"))
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -13654,6 +13792,8 @@ COMMANDS = {
         "dpo": cmd_dpo,
         "force": cmd_force,
         "emv": cmd_emv,
+        "stc": cmd_stc,
+        "chaikinosc": cmd_chaikinosc,
         "confluence": cmd_confluence,
 }
 

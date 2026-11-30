@@ -2136,3 +2136,82 @@ def ease_of_movement(
         _safe_ratio(num, pl.col(volume_col).cast(pl.Float64), 0.0))
     out = df.with_columns(emv.alias("emv"))
     return out.with_columns(pl.col("emv").rolling_mean(period).alias("emv_sma"))
+
+
+def schaff_trend_cycle(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    fast: int = 23,
+    slow: int = 50,
+    cycle: int = 10,
+) -> pl.DataFrame:
+    """Schaff Trend Cycle: MACD run through two smoothed stochastics, in [0, 100].
+
+    ``macd = EMA(fast) - EMA(slow)``; a ``cycle``-bar stochastic of ``macd`` is
+    smoothed with an alpha-0.5 EMA, and the same stochastic+smoothing is
+    applied once more. Faster than MACD at turns; 25/75 are the usual
+    oversold/overbought lines. A flat stochastic window reads 50.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Close column name.
+        fast, slow: MACD EMA spans with 1 <= fast < slow.
+        cycle: Stochastic lookback (>= 2).
+
+    Returns:
+        DataFrame with added ``stc``; null during warmup.
+
+    Example:
+        >>> schaff_trend_cycle(pl.DataFrame({"close": [3.0] * 5}), fast=1, slow=2, cycle=2)["stc"].to_list()
+        [None, None, 50.0, 50.0, 50.0]
+    """
+    if not 1 <= fast < slow or cycle < 2:
+        raise ValueError("need 1 <= fast < slow and cycle >= 2")
+
+    def stoch_smooth(x: pl.Expr) -> pl.Expr:
+        lo, hi = x.rolling_min(cycle), x.rolling_max(cycle)
+        return _safe_ratio(100 * (x - lo), hi - lo, 50.0).ewm_mean(alpha=0.5, adjust=False)
+
+    c = pl.col(close_col).cast(pl.Float64)
+    macd_line = c.ewm_mean(span=fast, adjust=False) - c.ewm_mean(span=slow, adjust=False)
+    return df.with_columns(stoch_smooth(stoch_smooth(macd_line)).alias("stc"))
+
+
+def chaikin_oscillator(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    close_col: str = "close",
+    volume_col: str = "volume",
+    fast: int = 3,
+    slow: int = 10,
+) -> pl.DataFrame:
+    """Chaikin Oscillator: MACD of the Accumulation/Distribution line.
+
+    ``adl = cumsum(mfm * volume)`` with the CMF money-flow multiplier (0 on
+    zero-range bars); ``chaikin_osc = EMA(adl, fast) - EMA(adl, slow)``.
+    Positive and rising means accumulation is accelerating.
+
+    Args:
+        df: OHLCV DataFrame, oldest first.
+        high_col, low_col, close_col, volume_col: Column names.
+        fast, slow: EMA spans with 1 <= fast < slow.
+
+    Returns:
+        DataFrame with added ``adl`` and ``chaikin_osc``.
+
+    Example:
+        >>> df = pl.DataFrame({"high": [2.0] * 3, "low": [1.0] * 3,
+        ...                    "close": [2.0] * 3, "volume": [10.0] * 3})
+        >>> chaikin_oscillator(df, fast=1, slow=2)["adl"].to_list()
+        [10.0, 20.0, 30.0]
+    """
+    if not 1 <= fast < slow:
+        raise ValueError(f"need 1 <= fast < slow, got {fast}, {slow}")
+
+    h, lo, c = (pl.col(x).cast(pl.Float64) for x in (high_col, low_col, close_col))
+    mfm = pl.when(h > lo).then(((c - lo) - (h - c)) / (h - lo)).otherwise(0.0)
+    out = df.with_columns((mfm * pl.col(volume_col).cast(pl.Float64)).cum_sum().alias("adl"))
+    adl = pl.col("adl")
+    return out.with_columns(
+        (adl.ewm_mean(span=fast, adjust=False) - adl.ewm_mean(span=slow, adjust=False)).alias("chaikin_osc"))
