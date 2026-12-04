@@ -2856,6 +2856,29 @@ Examples:
     frac_parser.add_argument("--span", type=int, default=2, help="Bars on each side (default: 2)")
     frac_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- rvi subcommand ---
+    rvi_parser = subparsers.add_parser(
+        "rvi",
+        help="Dorsey Relative Volatility Index: volatility on up vs down days, zone and 50-line streak",
+    )
+    rvi_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    rvi_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    rvi_parser.add_argument("--std-period", type=int, default=10, help="Std-dev window (default: 10)")
+    rvi_parser.add_argument("--period", type=int, default=14, help="Wilder smoothing (default: 14)")
+    rvi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- chaikin-vol subcommand ---
+    cvol_parser = subparsers.add_parser(
+        "chaikin-vol",
+        help="Chaikin Volatility: rate of change of the smoothed high-low range, percentile, spikes",
+    )
+    cvol_parser.add_argument("--data", required=True, help="Parquet file with high/low columns")
+    cvol_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    cvol_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    cvol_parser.add_argument("--ema-period", type=int, default=10, help="Range EMA span (default: 10)")
+    cvol_parser.add_argument("--roc-period", type=int, default=10, help="ROC lookback (default: 10)")
+    cvol_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- linreg subcommand ---
     lr_parser = subparsers.add_parser(
         "linreg",
@@ -13024,6 +13047,104 @@ def cmd_impulse(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_rvi(args: argparse.Namespace) -> int:
+    """Report the Dorsey Relative Volatility Index, its zone and 50-line cross.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import relative_volatility_index
+
+    if args.std_period < 2 or args.period < 1:
+        print("Error: need --std-period >= 2 and --period >= 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.std_period + args.period)
+    if df is None:
+        return 1
+
+    vals = relative_volatility_index(df, close_col=args.close_col, std_period=args.std_period,
+                                     period=args.period)["rvi"].drop_nulls().to_list()
+    now = vals[-1]
+    above = now > 50
+    streak = 1
+    while streak < len(vals) and (vals[-1 - streak] > 50) == above:
+        streak += 1
+    result = {
+        "n_bars": df.height,
+        "rvi": now,
+        "zone": "high" if now >= 60 else "low" if now <= 40 else "neutral",
+        # Dorsey's filter: only take longs when volatility sits on up days, shorts the reverse
+        "confirms": "long" if now > 50 else "short" if now < 50 else "none",
+        "side_streak": streak,
+        "change_5": now - vals[-6] if len(vals) > 5 else None,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Relative Volatility Index ===\n")
+    print(f"Bars: {df.height}")
+    print(f"RVI: {now:.1f} ({result['zone']})   Confirms: {result['confirms'].upper()}   "
+          f"{'above' if above else 'at/below'} 50 for {streak} bars")
+    print()
+    return 0
+
+
+def cmd_chaikin_vol(args: argparse.Namespace) -> int:
+    """Report Chaikin Volatility, its percentile and whether ranges are expanding.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import chaikin_volatility
+
+    if args.ema_period < 1 or args.roc_period < 1:
+        print("Error: need --ema-period >= 1 and --roc-period >= 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.high_col, args.low_col], args.ema_period + args.roc_period + 1)
+    if df is None:
+        return 1
+
+    vals = chaikin_volatility(df, high_col=args.high_col, low_col=args.low_col,
+                              ema_period=args.ema_period, roc_period=args.roc_period
+                              )["chaikin_vol"].drop_nulls().to_list()
+    if not vals:
+        print("Error: high-low range is zero throughout")
+        return 1
+    now = vals[-1]
+    pct = sum(v <= now for v in vals) / len(vals)
+    result = {
+        "n_bars": df.height,
+        "chaikin_vol": now,
+        "percentile": pct,
+        "regime": "expanding" if now > 0 else "contracting",
+        # ponytail: fixed +/-25% spike cut-off, make it a flag if assets differ a lot
+        "spike": now >= 25,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Chaikin Volatility ===\n")
+    print(f"Bars: {df.height}")
+    print(f"Chaikin Vol: {now:+.1f}%   Percentile: {pct:.0%}   Ranges {result['regime'].upper()}"
+          + ("   SPIKE" if result["spike"] else ""))
+    print()
+    return 0
+
+
 def cmd_linreg(args: argparse.Namespace) -> int:
     """Report the rolling regression trend, its quality and where price sits in the channel.
 
@@ -14866,6 +14987,8 @@ COMMANDS = {
         "fractals": cmd_fractals,
         "linreg": cmd_linreg,
         "cog": cmd_cog,
+        "rvi": cmd_rvi,
+        "chaikin-vol": cmd_chaikin_vol,
         "confluence": cmd_confluence,
 }
 

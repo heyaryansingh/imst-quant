@@ -2834,3 +2834,77 @@ def center_of_gravity(
     # sum_horizontal ignores nulls, so gate on the window being full
     cog = pl.when(den.is_null()).then(None).otherwise((period + 1) / 2 - num / den)
     return df.with_columns(cog.alias("cog")).with_columns(pl.col("cog").shift(1).alias("cog_signal"))
+
+
+def relative_volatility_index(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    std_period: int = 10,
+    period: int = 14,
+) -> pl.DataFrame:
+    """Dorsey Relative Volatility Index (RVI).
+
+    RSI's structure applied to volatility instead of price change: the rolling
+    standard deviation of close is credited to "up" on bars that close higher
+    and to "down" on bars that close lower, each Wilder-smoothed over
+    ``period``. ``rvi = 100 * up / (up + down)``; above 50 means volatility is
+    concentrated on up days (a confirmation filter for long signals).
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Column name.
+        std_period: Standard-deviation window (>= 2).
+        period: Wilder smoothing period (>= 1).
+
+    Returns:
+        DataFrame with added ``rvi`` (null until the first full std window;
+        50 when both sides are zero).
+    """
+    if std_period < 2 or period < 1:
+        raise ValueError("std_period must be >= 2 and period >= 1")
+
+    c = pl.col(close_col).cast(pl.Float64)
+    sd = c.rolling_std(std_period)
+    chg = c.diff()
+    alpha = 1.0 / period
+    up = pl.when(chg > 0).then(sd).otherwise(0.0).ewm_mean(alpha=alpha, adjust=False, ignore_nulls=True)
+    down = pl.when(chg < 0).then(sd).otherwise(0.0).ewm_mean(alpha=alpha, adjust=False, ignore_nulls=True)
+    total = up + down
+    rvi = pl.when(sd.is_null()).then(None).when(total > 0).then(100 * up / total).otherwise(50.0)
+    return df.with_columns(rvi.alias("rvi"))
+
+
+def chaikin_volatility(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    ema_period: int = 10,
+    roc_period: int = 10,
+) -> pl.DataFrame:
+    """Chaikin Volatility: rate of change of the smoothed high-low range.
+
+    ``hl_ema = EMA(high - low, ema_period)`` and
+    ``chaikin_vol = 100 * (hl_ema / hl_ema.shift(roc_period) - 1)``. A sharp
+    rise means ranges are expanding quickly (often near panicky bottoms or
+    breakouts); a fall means ranges are contracting.
+
+    Args:
+        df: DataFrame with high and low columns, oldest first.
+        high_col, low_col: Column names.
+        ema_period: Range EMA span (>= 1).
+        roc_period: Rate-of-change lookback (>= 1).
+
+    Returns:
+        DataFrame with added ``hl_ema`` and ``chaikin_vol`` (null when the
+        lagged range is zero).
+    """
+    if ema_period < 1 or roc_period < 1:
+        raise ValueError("ema_period and roc_period must be >= 1")
+
+    rng = pl.col(high_col).cast(pl.Float64) - pl.col(low_col).cast(pl.Float64)
+    ema = rng.ewm_mean(span=ema_period, adjust=False)
+    prev = ema.shift(roc_period)
+    return df.with_columns(
+        ema.alias("hl_ema"),
+        pl.when(prev > 0).then(100 * (ema / prev - 1)).otherwise(None).alias("chaikin_vol"),
+    )
