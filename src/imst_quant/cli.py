@@ -2900,6 +2900,32 @@ Examples:
     tema_parser.add_argument("--period", type=int, default=20, help="EMA span (default: 20)")
     tema_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- wad subcommand ---
+    wad_parser = subparsers.add_parser(
+        "wad",
+        help="Williams Accumulation/Distribution: window trend and price/WAD divergence",
+    )
+    wad_parser.add_argument("--data", required=True, help="Parquet file with high/low/close columns")
+    wad_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    wad_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    wad_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    wad_parser.add_argument("--window", type=int, default=20, help="Divergence window (default: 20)")
+    wad_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- safezone subcommand ---
+    safezone_parser = subparsers.add_parser(
+        "safezone",
+        help="Elder SafeZone stops: penetration-based long/short stop levels, distance and breaches",
+    )
+    safezone_parser.add_argument("--data", required=True, help="Parquet file with high/low/close columns")
+    safezone_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    safezone_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    safezone_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    safezone_parser.add_argument("--lookback", type=int, default=10, help="Penetration window (default: 10)")
+    safezone_parser.add_argument("--mult", type=float, default=2.0, help="Penetration multiple (default: 2.0)")
+    safezone_parser.add_argument("--hold", type=int, default=3, help="Ratchet bars (default: 3)")
+    safezone_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- rvi subcommand ---
     rvi_parser = subparsers.add_parser(
         "rvi",
@@ -13300,6 +13326,115 @@ def cmd_tema(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_wad(args: argparse.Namespace) -> int:
+    """Report Williams A/D over a window and any divergence with price.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import williams_ad
+
+    if args.window < 2:
+        print("Error: need --window >= 2")
+        return 1
+    cols = [args.high_col, args.low_col, args.close_col]
+    df = _load_clean_ohlc(args, cols, args.window + 1)
+    if df is None:
+        return 1
+
+    out = williams_ad(df, high_col=args.high_col, low_col=args.low_col, close_col=args.close_col)
+    close = out[args.close_col].to_list()[-args.window:]
+    wad = out["wad"].to_list()[-args.window:]
+    # ponytail: divergence = price at a window extreme the accumulation line does not confirm
+    divergence = None
+    if close[-1] >= max(close) and wad[-1] < max(wad):
+        divergence = "bearish"
+    elif close[-1] <= min(close) and wad[-1] > min(wad):
+        divergence = "bullish"
+    change = wad[-1] - wad[0]
+    result = {
+        "n_bars": df.height,
+        "wad": wad[-1],
+        "wad_change": change,
+        "price_change_pct": 100 * (close[-1] / close[0] - 1),
+        "flow": "accumulation" if change > 0 else "distribution" if change < 0 else "flat",
+        "divergence": divergence,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Williams Accumulation/Distribution ===\n")
+    print(f"Bars: {df.height}   Window: {args.window}")
+    print(f"WAD: {wad[-1]:.4f}   Window change: {change:+.4f}   Price: {result['price_change_pct']:+.2f}%")
+    print(f"Flow: {result['flow'].upper()}   Divergence: {(divergence or 'none').upper()}")
+    print()
+    return 0
+
+
+def cmd_safezone(args: argparse.Namespace) -> int:
+    """Report Elder SafeZone long/short stops for the next bar and last-bar breaches.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    import polars as pl
+
+    from imst_quant.utils.technical_indicators import elder_safezone
+
+    if args.lookback < 1 or args.hold < 1 or args.mult <= 0:
+        print("Error: need --lookback >= 1, --hold >= 1 and --mult > 0")
+        return 1
+    cols = [args.high_col, args.low_col, args.close_col]
+    df = _load_clean_ohlc(args, cols, args.lookback + args.hold + 2)
+    if df is None:
+        return 1
+
+    # one extra empty row so the shifted stop for the *next* bar is computed too
+    nxt = pl.concat([df, pl.DataFrame({c: [None] for c in cols}, schema={c: pl.Float64 for c in cols})])
+    out = elder_safezone(nxt, high_col=args.high_col, low_col=args.low_col,
+                         lookback=args.lookback, mult=args.mult, hold=args.hold)
+    long_next, short_next = out["safezone_long"][-1], out["safezone_short"][-1]
+    long_last, short_last = out["safezone_long"][-2], out["safezone_short"][-2]
+    close, high, low = df[args.close_col][-1], df[args.high_col][-1], df[args.low_col][-1]
+    result = {
+        "n_bars": df.height,
+        "close": close,
+        "long_stop": long_next,
+        "short_stop": short_next,
+        "long_distance_pct": 100 * (close / long_next - 1) if long_next else None,
+        "short_distance_pct": 100 * (short_next / close - 1) if short_next else None,
+        "long_stopped": long_last is not None and low < long_last,
+        "short_stopped": short_last is not None and high > short_last,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    def fmt(v):
+        return f"{v:.4f}" if v is not None else "n/a"
+
+    print("\n=== Elder SafeZone Stops ===\n")
+    print(f"Bars: {df.height}   Lookback: {args.lookback}   Mult: {args.mult:g}   Hold: {args.hold}")
+    print(f"Close: {close:.4f}   Long stop: {fmt(long_next)}   Short stop: {fmt(short_next)}")
+    hits = [s for s, f in (("LONG", result["long_stopped"]), ("SHORT", result["short_stopped"])) if f]
+    print(f"Stopped out on last bar: {', '.join(hits) or 'none'}")
+    print()
+    return 0
+
+
 def cmd_rvi(args: argparse.Namespace) -> int:
     """Report the Dorsey Relative Volatility Index, its zone and 50-line cross.
 
@@ -15246,6 +15381,8 @@ COMMANDS = {
         "gapo": cmd_gapo,
         "zlema": cmd_zlema,
         "tema": cmd_tema,
+        "wad": cmd_wad,
+        "safezone": cmd_safezone,
         "confluence": cmd_confluence,
 }
 

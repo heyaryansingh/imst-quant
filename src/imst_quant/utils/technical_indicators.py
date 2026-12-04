@@ -3027,3 +3027,76 @@ def triple_ema(
     e2 = e1.ewm_mean(span=period, adjust=False)
     e3 = e2.ewm_mean(span=period, adjust=False)
     return df.with_columns(e1.alias("ema"), (2 * e1 - e2).alias("dema"), (3 * e1 - 3 * e2 + e3).alias("tema"))
+
+
+def williams_ad(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    close_col: str = "close",
+) -> pl.DataFrame:
+    """Williams Accumulation/Distribution (WAD).
+
+    With true range high ``TRH = max(high, prev_close)`` and true range low
+    ``TRL = min(low, prev_close)``: an up close adds ``close - TRL``, a down
+    close adds ``close - TRH`` (negative) and an unchanged close adds 0.
+    ``wad`` is the running sum. Williams traded divergences between WAD and
+    price rather than its level.
+
+    Args:
+        df: DataFrame with high/low/close columns, oldest first.
+        high_col, low_col, close_col: Column names.
+
+    Returns:
+        DataFrame with added ``wad_delta`` and ``wad`` (first row 0).
+    """
+    h, lo, c = (pl.col(x).cast(pl.Float64) for x in (high_col, low_col, close_col))
+    prev = c.shift(1)
+    delta = (pl.when(c > prev).then(c - pl.min_horizontal(lo, prev))
+             .when(c < prev).then(c - pl.max_horizontal(h, prev))
+             .otherwise(0.0))
+    return df.with_columns(delta.alias("wad_delta"), delta.cum_sum().alias("wad"))
+
+
+def elder_safezone(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    lookback: int = 10,
+    mult: float = 2.0,
+    hold: int = 3,
+) -> pl.DataFrame:
+    """Elder SafeZone stops.
+
+    Downside penetration is how far a low undercuts the previous low (0 when
+    it does not). The long stop is ``low - mult * mean(nonzero penetrations
+    over lookback)``, shifted one bar so it is known before the bar trades,
+    then held at its highest value of the last ``hold`` bars so it never drops
+    straight back. The short stop mirrors this with upside penetrations of the
+    previous high.
+
+    Args:
+        df: DataFrame with high and low columns, oldest first.
+        high_col, low_col: Column names.
+        lookback: Penetration averaging window (>= 1).
+        mult: Penetration multiple (> 0).
+        hold: Ratchet window in bars (>= 1; 1 disables the ratchet).
+
+    Returns:
+        DataFrame with added ``safezone_long`` and ``safezone_short`` (null
+        until defined, or when the window had no penetration at all).
+    """
+    if lookback < 1 or hold < 1 or mult <= 0:
+        raise ValueError(f"need lookback >= 1, hold >= 1, mult > 0; got {lookback}, {hold}, {mult}")
+
+    h, lo = pl.col(high_col).cast(pl.Float64), pl.col(low_col).cast(pl.Float64)
+
+    def avg_pen(pen):
+        cnt = (pen > 0).cast(pl.Float64).rolling_sum(lookback)
+        return pl.when(cnt > 0).then(pen.rolling_sum(lookback) / cnt).otherwise(None)
+
+    down = (lo.shift(1) - lo).clip(lower_bound=0)
+    up = (h - h.shift(1)).clip(lower_bound=0)
+    long_stop = (lo - mult * avg_pen(down)).shift(1).rolling_max(hold)
+    short_stop = (h + mult * avg_pen(up)).shift(1).rolling_min(hold)
+    return df.with_columns(long_stop.alias("safezone_long"), short_stop.alias("safezone_short"))
