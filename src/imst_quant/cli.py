@@ -2834,6 +2834,28 @@ Examples:
     imp_parser.add_argument("--signal", type=int, default=9, help="MACD signal span (default: 9)")
     imp_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- alligator subcommand ---
+    gator_parser = subparsers.add_parser(
+        "alligator",
+        help="Williams Alligator: eating/sleeping state, line order and how long it has held",
+    )
+    gator_parser.add_argument("--data", required=True, help="Parquet file with high/low columns")
+    gator_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    gator_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    gator_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- fractals subcommand ---
+    frac_parser = subparsers.add_parser(
+        "fractals",
+        help="Williams Fractals: latest confirmed swing high/low and breakout status",
+    )
+    frac_parser.add_argument("--data", required=True, help="Parquet file with high/low/close columns")
+    frac_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    frac_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    frac_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    frac_parser.add_argument("--span", type=int, default=2, help="Bars on each side (default: 2)")
+    frac_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -12980,6 +13002,124 @@ def cmd_impulse(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_alligator(args: argparse.Namespace) -> int:
+    """Report the Williams Alligator state and how long it has held.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import williams_alligator
+
+    df = _load_clean_ohlc(args, [args.high_col, args.low_col], 30)
+    if df is None:
+        return 1
+
+    out = williams_alligator(df, high_col=args.high_col, low_col=args.low_col).drop_nulls(
+        ["gator_jaw", "gator_teeth", "gator_lips"])
+    jaw, teeth, lips = (out[c].to_list() for c in ("gator_jaw", "gator_teeth", "gator_lips"))
+
+    def state(i: int) -> str:
+        if lips[i] > teeth[i] > jaw[i]:
+            return "eating up"
+        if lips[i] < teeth[i] < jaw[i]:
+            return "eating down"
+        return "sleeping"
+
+    now = state(-1)
+    streak = 1
+    while streak < len(jaw) and state(-1 - streak) == now:
+        streak += 1
+    mid = (df[args.high_col][-1] + df[args.low_col][-1]) / 2
+    result = {
+        "n_bars": df.height,
+        "jaw": jaw[-1],
+        "teeth": teeth[-1],
+        "lips": lips[-1],
+        "state": now,
+        "state_streak": streak,
+        # line spread relative to price: widening mouth = strengthening trend
+        "mouth_width_pct": (max(jaw[-1], teeth[-1], lips[-1]) - min(jaw[-1], teeth[-1], lips[-1])) / mid,
+        "price_vs_lines": ("above" if mid > max(jaw[-1], teeth[-1], lips[-1])
+                           else "below" if mid < min(jaw[-1], teeth[-1], lips[-1]) else "inside"),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Williams Alligator ===\n")
+    print(f"Bars: {df.height}")
+    print(f"Jaw: {jaw[-1]:,.4f}   Teeth: {teeth[-1]:,.4f}   Lips: {lips[-1]:,.4f}")
+    print(f"State: {now.upper()} for {streak} bars   Mouth: {result['mouth_width_pct']:.2%}   "
+          f"Price {result['price_vs_lines'].upper()} the lines")
+    print()
+    return 0
+
+
+def cmd_fractals(args: argparse.Namespace) -> int:
+    """Report the latest confirmed fractal high/low and whether price broke them.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import williams_fractals
+
+    if args.span < 1:
+        print("Error: need --span >= 1")
+        return 1
+    cols = [args.high_col, args.low_col, args.close_col]
+    df = _load_clean_ohlc(args, cols, 2 * args.span + 2)
+    if df is None:
+        return 1
+
+    out = williams_fractals(df, high_col=args.high_col, low_col=args.low_col, span=args.span)
+    n = out.height
+    ups = [i for i, f in enumerate(out["fractal_up"].to_list()) if f]
+    downs = [i for i, f in enumerate(out["fractal_down"].to_list()) if f]
+    close = out[args.close_col][-1]
+
+    def latest(idx: list, col: str):
+        if not idx:
+            return None
+        i = idx[-1]
+        return {"level": out[col][i], "bars_ago": n - 1 - i}
+
+    up, down = latest(ups, args.high_col), latest(downs, args.low_col)
+    result = {
+        "n_bars": n,
+        "close": close,
+        "fractal_high": up,
+        "fractal_low": down,
+        "n_fractal_highs": len(ups),
+        "n_fractal_lows": len(downs),
+        # Williams: close through the last swing high/low is the breakout trigger
+        "breakout": ("up" if up and close > up["level"]
+                     else "down" if down and close < down["level"] else None),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Williams Fractals ===\n")
+    print(f"Bars: {n}   Span: {args.span}   Close: {close:,.4f}")
+    for name, f in (("Fractal high", up), ("Fractal low", down)):
+        print(f"{name}: " + (f"{f['level']:,.4f} ({f['bars_ago']} bars ago)" if f else "none"))
+    print(f"Breakout: {(result['breakout'] or 'none').upper()}")
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -14592,6 +14732,8 @@ COMMANDS = {
         "mcginley": cmd_mcginley,
         "kroll": cmd_kroll,
         "impulse": cmd_impulse,
+        "alligator": cmd_alligator,
+        "fractals": cmd_fractals,
         "confluence": cmd_confluence,
 }
 

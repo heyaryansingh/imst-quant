@@ -2668,3 +2668,81 @@ def elder_impulse(
     impulse = pl.when(up).then(1).when(down).then(-1).otherwise(0)
     return df.with_columns(
         pl.when(ema.diff().is_null()).then(None).otherwise(impulse).cast(pl.Int8).alias("impulse"))
+
+
+def williams_alligator(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    jaw: int = 13,
+    teeth: int = 8,
+    lips: int = 5,
+    jaw_shift: int = 8,
+    teeth_shift: int = 5,
+    lips_shift: int = 3,
+) -> pl.DataFrame:
+    """Williams Alligator: three shifted smoothed MAs of the median price.
+
+    Each line is Wilder's smoothed MA (alpha ``1/n``) of ``(high + low) / 2``,
+    delayed by its shift so the value at bar ``t`` is the one Williams plots
+    there (computed from data up to ``t - shift``, i.e. causal). Lines fanned
+    out lips > teeth > jaw = the alligator eating an uptrend, reversed = a
+    downtrend, tangled = sleeping (no trend).
+
+    Args:
+        df: DataFrame with high and low columns, oldest first.
+        high_col, low_col: Column names.
+        jaw, teeth, lips: Smoothing periods (>= 1).
+        jaw_shift, teeth_shift, lips_shift: Forward shifts (>= 0).
+
+    Returns:
+        DataFrame with added ``gator_jaw``, ``gator_teeth`` and ``gator_lips``.
+    """
+    if min(jaw, teeth, lips) < 1 or min(jaw_shift, teeth_shift, lips_shift) < 0:
+        raise ValueError("periods must be >= 1 and shifts >= 0")
+
+    median = (pl.col(high_col).cast(pl.Float64) + pl.col(low_col).cast(pl.Float64)) / 2
+    return df.with_columns(
+        median.ewm_mean(alpha=1.0 / n, adjust=False).shift(s).alias(name)
+        for name, n, s in (("gator_jaw", jaw, jaw_shift), ("gator_teeth", teeth, teeth_shift),
+                           ("gator_lips", lips, lips_shift))
+    )
+
+
+def williams_fractals(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    span: int = 2,
+) -> pl.DataFrame:
+    """Williams Fractals: local swing highs and lows.
+
+    Bar ``i`` is an up fractal when its high is strictly above the highs of the
+    ``span`` bars on each side; a down fractal mirrors that on lows. A fractal
+    needs ``span`` later bars, so it is only *confirmed* ``span`` bars after it
+    forms: never trade on a flag less than ``span`` bars old (the last ``span``
+    rows are always False).
+
+    Args:
+        df: DataFrame with high and low columns, oldest first.
+        high_col, low_col: Column names.
+        span: Bars required on each side (>= 1).
+
+    Returns:
+        DataFrame with added boolean ``fractal_up`` and ``fractal_down``.
+
+    Example:
+        >>> df = pl.DataFrame({"high": [1.0, 2.0, 5.0, 2.0, 1.0],
+        ...                    "low": [1.0, 0.5, 2.0, 0.5, 1.0]})
+        >>> williams_fractals(df)["fractal_up"].to_list()
+        [False, False, True, False, False]
+    """
+    if span < 1:
+        raise ValueError(f"span must be >= 1, got {span}")
+
+    h, lo = pl.col(high_col).cast(pl.Float64), pl.col(low_col).cast(pl.Float64)
+    offsets = [k for k in range(-span, span + 1) if k]
+    up = pl.all_horizontal([h > h.shift(k) for k in offsets])
+    down = pl.all_horizontal([lo < lo.shift(k) for k in offsets])
+    return df.with_columns(up.fill_null(False).alias("fractal_up"),
+                           down.fill_null(False).alias("fractal_down"))
