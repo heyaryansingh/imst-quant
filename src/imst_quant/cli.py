@@ -2856,6 +2856,30 @@ Examples:
     frac_parser.add_argument("--span", type=int, default=2, help="Bars on each side (default: 2)")
     frac_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- pgo subcommand ---
+    pgo_parser = subparsers.add_parser(
+        "pgo",
+        help="Pretty Good Oscillator: ATR-scaled distance from SMA and +/-3 entry / zero exit state",
+    )
+    pgo_parser.add_argument("--data", required=True, help="Parquet file with high/low/close columns")
+    pgo_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    pgo_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    pgo_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    pgo_parser.add_argument("--period", type=int, default=14, help="SMA/ATR period (default: 14)")
+    pgo_parser.add_argument("--threshold", type=float, default=3.0, help="Entry level (default: 3.0)")
+    pgo_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- gapo subcommand ---
+    gapo_parser = subparsers.add_parser(
+        "gapo",
+        help="Gopalakrishnan Range Index: log range per period vs its own history (erratic/quiet)",
+    )
+    gapo_parser.add_argument("--data", required=True, help="Parquet file with high/low columns")
+    gapo_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    gapo_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    gapo_parser.add_argument("--period", type=int, default=5, help="Lookback (default: 5)")
+    gapo_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- rvi subcommand ---
     rvi_parser = subparsers.add_parser(
         "rvi",
@@ -13047,6 +13071,108 @@ def cmd_impulse(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pgo(args: argparse.Namespace) -> int:
+    """Report the Pretty Good Oscillator and Johnson's +/-threshold position state.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import pretty_good_oscillator
+
+    if args.period < 1 or args.threshold <= 0:
+        print("Error: need --period >= 1 and --threshold > 0")
+        return 1
+    cols = [args.high_col, args.low_col, args.close_col]
+    df = _load_clean_ohlc(args, cols, args.period + 1)
+    if df is None:
+        return 1
+
+    vals = pretty_good_oscillator(df, high_col=args.high_col, low_col=args.low_col,
+                                  close_col=args.close_col, period=args.period)["pgo"].drop_nulls().to_list()
+    if not vals:
+        print("Error: true range is zero throughout")
+        return 1
+    # replay Johnson's rule: enter beyond +/-threshold, exit when PGO crosses back through zero
+    pos, entered = "flat", None
+    for i, v in enumerate(vals):
+        if pos == "flat" and abs(v) >= args.threshold:
+            pos, entered = ("long" if v > 0 else "short"), i
+        elif (pos == "long" and v <= 0) or (pos == "short" and v >= 0):
+            pos, entered = "flat", None
+    result = {
+        "n_bars": df.height,
+        "pgo": vals[-1],
+        "threshold": args.threshold,
+        "position": pos,
+        "position_bars": len(vals) - 1 - entered if entered is not None else None,
+        "extreme": abs(vals[-1]) >= args.threshold,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Pretty Good Oscillator ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"PGO: {vals[-1]:+.2f} ATRs from the SMA   Threshold: +/-{args.threshold:g}")
+    held = f" for {result['position_bars']} bars" if entered is not None else ""
+    print(f"Position: {pos.upper()}{held}")
+    print()
+    return 0
+
+
+def cmd_gapo(args: argparse.Namespace) -> int:
+    """Report the Gopalakrishnan Range Index against its own history.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import gopalakrishnan_range_index
+
+    if args.period < 2:
+        print("Error: need --period >= 2")
+        return 1
+    df = _load_clean_ohlc(args, [args.high_col, args.low_col], args.period + 1)
+    if df is None:
+        return 1
+
+    vals = gopalakrishnan_range_index(df, high_col=args.high_col, low_col=args.low_col,
+                                      period=args.period)["gapo"].drop_nulls().to_list()
+    if not vals:
+        print("Error: high-low range is zero throughout")
+        return 1
+    now = vals[-1]
+    pct = sum(v <= now for v in vals) / len(vals)
+    result = {
+        "n_bars": df.height,
+        "gapo": now,
+        "mean": sum(vals) / len(vals),
+        "percentile": pct,
+        "regime": "erratic" if pct >= 0.8 else "quiet" if pct <= 0.2 else "normal",
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Gopalakrishnan Range Index ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"GAPO: {now:.3f}   Mean: {result['mean']:.3f}   Percentile: {pct:.0%}   "
+          f"Regime: {result['regime'].upper()}")
+    print()
+    return 0
+
+
 def cmd_rvi(args: argparse.Namespace) -> int:
     """Report the Dorsey Relative Volatility Index, its zone and 50-line cross.
 
@@ -14989,6 +15115,8 @@ COMMANDS = {
         "cog": cmd_cog,
         "rvi": cmd_rvi,
         "chaikin-vol": cmd_chaikin_vol,
+        "pgo": cmd_pgo,
+        "gapo": cmd_gapo,
         "confluence": cmd_confluence,
 }
 

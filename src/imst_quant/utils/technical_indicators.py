@@ -2908,3 +2908,67 @@ def chaikin_volatility(
         ema.alias("hl_ema"),
         pl.when(prev > 0).then(100 * (ema / prev - 1)).otherwise(None).alias("chaikin_vol"),
     )
+
+
+def pretty_good_oscillator(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    close_col: str = "close",
+    period: int = 14,
+) -> pl.DataFrame:
+    """Pretty Good Oscillator (Mark Johnson).
+
+    ``pgo = (close - SMA(close, period)) / EMA(true_range, period)``: distance
+    from the moving average in units of average true range. Johnson's rule:
+    above +3 starts a long-term long, below -3 a short; the trade is exited
+    when PGO returns to zero.
+
+    Args:
+        df: DataFrame with high/low/close columns, oldest first.
+        high_col, low_col, close_col: Column names.
+        period: SMA and ATR period (>= 1).
+
+    Returns:
+        DataFrame with added ``pgo`` (null until the SMA is defined, or when
+        the average true range is zero).
+    """
+    if period < 1:
+        raise ValueError(f"period must be >= 1, got {period}")
+
+    h, lo, c = (pl.col(x).cast(pl.Float64) for x in (high_col, low_col, close_col))
+    prev = c.shift(1)
+    tr = pl.max_horizontal(h - lo, (h - prev).abs(), (lo - prev).abs())
+    atr_ema = tr.ewm_mean(span=period, adjust=False)
+    sma = c.rolling_mean(period)
+    return df.with_columns(pl.when(atr_ema > 0).then((c - sma) / atr_ema).otherwise(None).alias("pgo"))
+
+
+def gopalakrishnan_range_index(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    period: int = 5,
+) -> pl.DataFrame:
+    """Gopalakrishnan Range Index (GAPO).
+
+    ``gapo = log(HH - LL) / log(period)`` over the trailing ``period`` bars.
+    Higher values mean a wider, more erratic range for the period; it is scale
+    dependent, so compare a series with its own history rather than across
+    instruments.
+
+    Args:
+        df: DataFrame with high and low columns, oldest first.
+        high_col, low_col: Column names.
+        period: Lookback (>= 2).
+
+    Returns:
+        DataFrame with added ``gapo`` (null when the range is zero).
+    """
+    if period < 2:
+        raise ValueError(f"period must be >= 2, got {period}")
+
+    rng = (pl.col(high_col).cast(pl.Float64).rolling_max(period)
+           - pl.col(low_col).cast(pl.Float64).rolling_min(period))
+    return df.with_columns(
+        pl.when(rng > 0).then(rng.log() / np.log(period)).otherwise(None).alias("gapo"))
