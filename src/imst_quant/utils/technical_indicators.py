@@ -2431,3 +2431,79 @@ def balance_of_power(
     o, h, lo, c = (pl.col(x).cast(pl.Float64) for x in (open_col, high_col, low_col, close_col))
     out = df.with_columns(_safe_ratio(c - o, h - lo, 0.0).alias("bop_raw"))
     return out.with_columns(pl.col("bop_raw").rolling_mean(period).alias("bop"))
+
+
+def vertical_horizontal_filter(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    period: int = 28,
+) -> pl.DataFrame:
+    """Vertical Horizontal Filter: trending vs congested market.
+
+    ``vhf = (max(close) - min(close)) / sum(|close - close[-1]|)`` over the
+    last ``period`` bar-to-bar changes (``period + 1`` closes). Near 1 means price moved in a straight line (trend);
+    small values mean lots of back-and-forth for little net range (chop).
+    Zero total movement yields 0.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Column name.
+        period: Lookback window (>= 2).
+
+    Returns:
+        DataFrame with added ``vhf``; null during warmup.
+
+    Example:
+        >>> df = pl.DataFrame({"close": [1.0, 2.0, 3.0, 4.0]})
+        >>> vertical_horizontal_filter(df, period=3)["vhf"].to_list()
+        [None, None, None, 1.0]
+    """
+    if period < 2:
+        raise ValueError(f"period must be >= 2, got {period}")
+
+    c = pl.col(close_col).cast(pl.Float64)
+    span = c.rolling_max(period + 1) - c.rolling_min(period + 1)
+    travel = c.diff().abs().rolling_sum(period)
+    return df.with_columns(_safe_ratio(span, travel, 0.0).alias("vhf"))
+
+
+def random_walk_index(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    close_col: str = "close",
+    period: int = 14,
+) -> pl.DataFrame:
+    """Random Walk Index: is the move bigger than a random walk would make?
+
+    For each lookback ``k`` in ``2..period``:
+    ``up_k = (high - low[-k]) / (ATR_k * sqrt(k))`` and
+    ``down_k = (high[-k] - low) / (ATR_k * sqrt(k))`` where ``ATR_k`` is the
+    k-bar mean true range. ``rwi_high``/``rwi_low`` take the max over ``k``.
+    Values above 1 mean the move beats a random walk of the same volatility.
+
+    Args:
+        df: OHLC DataFrame, oldest first.
+        high_col, low_col, close_col: Column names.
+        period: Longest lookback (>= 2).
+
+    Returns:
+        DataFrame with added ``rwi_high`` and ``rwi_low``; null until ``period``
+        bars of history exist.
+    """
+    if period < 2:
+        raise ValueError(f"period must be >= 2, got {period}")
+
+    h, lo, c = (pl.col(x).cast(pl.Float64) for x in (high_col, low_col, close_col))
+    tr = pl.max_horizontal(h - lo, (h - c.shift(1)).abs(), (lo - c.shift(1)).abs())
+    ups, downs = [], []
+    for k in range(2, period + 1):
+        denom = tr.rolling_mean(k) * (k ** 0.5)
+        ups.append(_safe_ratio(h - lo.shift(k), denom, 0.0))
+        downs.append(_safe_ratio(h.shift(k) - lo, denom, 0.0))
+    # ponytail: max_horizontal skips nulls, so mask until the longest lookback is ready
+    ready = lo.shift(period).is_not_null()
+    return df.with_columns(
+        pl.when(ready).then(pl.max_horizontal(ups)).alias("rwi_high"),
+        pl.when(ready).then(pl.max_horizontal(downs)).alias("rwi_low"),
+    )

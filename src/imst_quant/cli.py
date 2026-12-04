@@ -2756,6 +2756,30 @@ Examples:
     bop_parser.add_argument("--period", type=int, default=14, help="SMA window (default: 14)")
     bop_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- vhf subcommand ---
+    vhf_parser = subparsers.add_parser(
+        "vhf",
+        help="Vertical Horizontal Filter: trending vs congested regime and its percentile",
+    )
+    vhf_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    vhf_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    vhf_parser.add_argument("--period", type=int, default=28, help="Lookback window (default: 28)")
+    vhf_parser.add_argument("--trend-level", type=float, default=0.40,
+                            help="VHF at or above this reads as trending (default: 0.40)")
+    vhf_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- rwi subcommand ---
+    rwi_parser = subparsers.add_parser(
+        "rwi",
+        help="Random Walk Index: is the up/down move bigger than a random walk would make",
+    )
+    rwi_parser.add_argument("--data", required=True, help="Parquet file with high/low/close columns")
+    rwi_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    rwi_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    rwi_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    rwi_parser.add_argument("--period", type=int, default=14, help="Longest lookback (default: 14)")
+    rwi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -12567,6 +12591,112 @@ def cmd_bop(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_vhf(args: argparse.Namespace) -> int:
+    """Report the Vertical Horizontal Filter regime, its percentile and direction.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import vertical_horizontal_filter
+
+    if args.period < 2:
+        print("Error: need --period >= 2")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.period + 2)
+    if df is None:
+        return 1
+
+    vals = vertical_horizontal_filter(df, close_col=args.close_col,
+                                      period=args.period)["vhf"].drop_nulls().to_list()
+    now = vals[-1]
+    trending = now >= args.trend_level
+    streak = 1
+    while streak < len(vals) and (vals[-1 - streak] >= args.trend_level) == trending:
+        streak += 1
+    closes = df[args.close_col]
+    net = closes[-1] - closes[-1 - args.period]
+    result = {
+        "n_bars": df.height,
+        "vhf": now,
+        "regime": "trending" if trending else "congested",
+        "regime_streak": streak,
+        "percentile": sum(v <= now for v in vals) / len(vals),
+        "rising": vals[-1] > vals[-2] if len(vals) > 1 else None,
+        "direction": "up" if net > 0 else "down" if net < 0 else "flat",
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Vertical Horizontal Filter ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}   Trend level: {args.trend_level:.2f}")
+    print(f"VHF: {now:.3f} ({result['percentile']:.0%} pct)   Rising: {result['rising']}")
+    print(f"Regime: {result['regime'].upper()} for {streak} bars   "
+          f"Net move: {result['direction'].upper()}")
+    print()
+    return 0
+
+
+def cmd_rwi(args: argparse.Namespace) -> int:
+    """Report the Random Walk Index, which side beats a random walk, and crosses.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import random_walk_index
+
+    if args.period < 2:
+        print("Error: need --period >= 2")
+        return 1
+    cols = [args.high_col, args.low_col, args.close_col]
+    df = _load_clean_ohlc(args, cols, args.period + 2)
+    if df is None:
+        return 1
+
+    out = random_walk_index(df, high_col=args.high_col, low_col=args.low_col,
+                            close_col=args.close_col, period=args.period).drop_nulls(
+                                ["rwi_high", "rwi_low"])
+    hi, lo = out["rwi_high"].to_list(), out["rwi_low"].to_list()
+    gaps = [a - b for a, b in zip(hi, lo)]
+    cross_dir, cross_ago, _ = _last_cross(gaps)
+    if hi[-1] > 1 and hi[-1] > lo[-1]:
+        trend = "uptrend"
+    elif lo[-1] > 1 and lo[-1] > hi[-1]:
+        trend = "downtrend"
+    else:
+        trend = "random walk"
+    result = {
+        "n_bars": df.height,
+        "rwi_high": hi[-1],
+        "rwi_low": lo[-1],
+        "trend": trend,
+        "last_cross": cross_dir,
+        "bars_since_cross": cross_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Random Walk Index ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"RWI high: {hi[-1]:.3f}   RWI low: {lo[-1]:.3f}   Trend: {trend.upper()}")
+    print("High/low cross: " + (f"{cross_dir.upper()} {cross_ago} bars ago" if cross_dir else "none"))
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -14173,6 +14303,8 @@ COMMANDS = {
         "nvi": cmd_nvi,
         "qstick": cmd_qstick,
         "bop": cmd_bop,
+        "vhf": cmd_vhf,
+        "rwi": cmd_rwi,
         "confluence": cmd_confluence,
 }
 
