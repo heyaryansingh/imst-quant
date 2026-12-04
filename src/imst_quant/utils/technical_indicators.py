@@ -2972,3 +2972,58 @@ def gopalakrishnan_range_index(
            - pl.col(low_col).cast(pl.Float64).rolling_min(period))
     return df.with_columns(
         pl.when(rng > 0).then(rng.log() / np.log(period)).otherwise(None).alias("gapo"))
+
+
+def zero_lag_ema(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    period: int = 20,
+) -> pl.DataFrame:
+    """Zero-Lag EMA (Ehlers/Way).
+
+    ``zlema = EMA(close + (close - close[lag]), period)`` with
+    ``lag = (period - 1) // 2``: the de-lagged input cancels most of the EMA's
+    trailing lag, so turns show up sooner at the cost of some overshoot.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Close column name.
+        period: EMA span (>= 1).
+
+    Returns:
+        DataFrame with added ``zlema`` (null for the first ``lag`` rows).
+    """
+    if period < 1:
+        raise ValueError(f"period must be >= 1, got {period}")
+
+    c = pl.col(close_col).cast(pl.Float64)
+    lag = (period - 1) // 2
+    return df.with_columns((2 * c - c.shift(lag)).ewm_mean(span=period, adjust=False).alias("zlema"))
+
+
+def triple_ema(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    period: int = 20,
+) -> pl.DataFrame:
+    """Double and triple exponential moving averages (Mulloy).
+
+    ``dema = 2*e1 - e2`` and ``tema = 3*e1 - 3*e2 + e3`` where ``e1`` is the
+    EMA of close, ``e2`` the EMA of ``e1`` and ``e3`` the EMA of ``e2``. Both
+    track a linear trend with zero steady-state lag.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Close column name.
+        period: EMA span (>= 1).
+
+    Returns:
+        DataFrame with added ``ema``, ``dema`` and ``tema``.
+    """
+    if period < 1:
+        raise ValueError(f"period must be >= 1, got {period}")
+
+    e1 = pl.col(close_col).cast(pl.Float64).ewm_mean(span=period, adjust=False)
+    e2 = e1.ewm_mean(span=period, adjust=False)
+    e3 = e2.ewm_mean(span=period, adjust=False)
+    return df.with_columns(e1.alias("ema"), (2 * e1 - e2).alias("dema"), (3 * e1 - 3 * e2 + e3).alias("tema"))

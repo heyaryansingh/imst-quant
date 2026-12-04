@@ -2880,6 +2880,26 @@ Examples:
     gapo_parser.add_argument("--period", type=int, default=5, help="Lookback (default: 5)")
     gapo_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- zlema subcommand ---
+    zlema_parser = subparsers.add_parser(
+        "zlema",
+        help="Zero-Lag EMA: price side, slope and bars since price crossed the de-lagged average",
+    )
+    zlema_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    zlema_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    zlema_parser.add_argument("--period", type=int, default=20, help="EMA span (default: 20)")
+    zlema_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- tema subcommand ---
+    tema_parser = subparsers.add_parser(
+        "tema",
+        help="TEMA vs EMA momentum (with DEMA): trend side, lead and bars since the last cross",
+    )
+    tema_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    tema_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    tema_parser.add_argument("--period", type=int, default=20, help="EMA span (default: 20)")
+    tema_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- rvi subcommand ---
     rvi_parser = subparsers.add_parser(
         "rvi",
@@ -13173,6 +13193,113 @@ def cmd_gapo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _bars_since_sign_change(diff: list):
+    """Bars since ``diff`` last changed sign (zeros skipped), or None if it never did."""
+    signs = [(i, d > 0) for i, d in enumerate(diff) if d != 0]
+    for k in range(len(signs) - 1, 0, -1):
+        if signs[k][1] != signs[k - 1][1]:
+            return len(diff) - 1 - signs[k][0]
+    return None
+
+
+def cmd_zlema(args: argparse.Namespace) -> int:
+    """Report the Zero-Lag EMA, which side price is on and how long it has been there.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import zero_lag_ema
+
+    if args.period < 2:
+        print("Error: need --period >= 2")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.period + 1)
+    if df is None:
+        return 1
+
+    out = zero_lag_ema(df, close_col=args.close_col, period=args.period).drop_nulls("zlema")
+    close, z = out[args.close_col].to_list(), out["zlema"].to_list()
+    diff = [c - v for c, v in zip(close, z)]
+    result = {
+        "n_bars": df.height,
+        "close": close[-1],
+        "zlema": z[-1],
+        "side": "above" if diff[-1] > 0 else "below" if diff[-1] < 0 else "at",
+        "distance_pct": 100 * diff[-1] / z[-1] if z[-1] else None,
+        "slope": "rising" if z[-1] > z[-2] else "falling" if z[-1] < z[-2] else "flat",
+        "bars_since_cross": _bars_since_sign_change(diff),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Zero-Lag EMA ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    dist = f"{result['distance_pct']:+.2f}%" if result["distance_pct"] is not None else "n/a"
+    print(f"Close: {close[-1]:.4f}   ZLEMA: {z[-1]:.4f} ({result['slope']})   Distance: {dist}")
+    since = result["bars_since_cross"]
+    print(f"Price {result['side'].upper()} ZLEMA" + (f" for {since} bars" if since is not None else " (no cross yet)"))
+    print()
+    return 0
+
+
+def cmd_tema(args: argparse.Namespace) -> int:
+    """Report TEMA/DEMA against the plain EMA of the same span.
+
+    TEMA has no lag on a steady trend while the EMA trails it, so TEMA above
+    the EMA marks upward momentum and a cross marks a momentum turn.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import triple_ema
+
+    if args.period < 2:
+        print("Error: need --period >= 2")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.period + 1)
+    if df is None:
+        return 1
+
+    out = triple_ema(df, close_col=args.close_col, period=args.period)
+    # ponytail: skip one span of EMA warm-up before reading crosses
+    tema, ema = out["tema"].to_list()[args.period:], out["ema"].to_list()[args.period:]
+    diff = [t - e for t, e in zip(tema, ema)]
+    result = {
+        "n_bars": df.height,
+        "close": out[args.close_col][-1],
+        "tema": tema[-1],
+        "dema": out["dema"][-1],
+        "ema": ema[-1],
+        "lead_pct": 100 * diff[-1] / ema[-1] if ema[-1] else None,
+        "trend": "bullish" if diff[-1] > 0 else "bearish" if diff[-1] < 0 else "neutral",
+        "bars_since_cross": _bars_since_sign_change(diff),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== TEMA Momentum ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"Close: {result['close']:.4f}   TEMA: {tema[-1]:.4f}   DEMA: {result['dema']:.4f}   EMA: {ema[-1]:.4f}")
+    since = result["bars_since_cross"]
+    print(f"Trend: {result['trend'].upper()}" + (f" for {since} bars" if since is not None else " (no cross yet)"))
+    print()
+    return 0
+
+
 def cmd_rvi(args: argparse.Namespace) -> int:
     """Report the Dorsey Relative Volatility Index, its zone and 50-line cross.
 
@@ -15117,6 +15244,8 @@ COMMANDS = {
         "chaikin-vol": cmd_chaikin_vol,
         "pgo": cmd_pgo,
         "gapo": cmd_gapo,
+        "zlema": cmd_zlema,
+        "tema": cmd_tema,
         "confluence": cmd_confluence,
 }
 
