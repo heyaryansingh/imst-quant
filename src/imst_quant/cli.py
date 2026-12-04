@@ -2780,6 +2780,33 @@ Examples:
     rwi_parser.add_argument("--period", type=int, default=14, help="Longest lookback (default: 14)")
     rwi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- smi subcommand ---
+    smi_parser = subparsers.add_parser(
+        "smi",
+        help="Stochastic Momentum Index: close vs range midpoint, zones and signal crosses",
+    )
+    smi_parser.add_argument("--data", required=True, help="Parquet file with high/low/close columns")
+    smi_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    smi_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    smi_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    smi_parser.add_argument("--period", type=int, default=10, help="High/low lookback (default: 10)")
+    smi_parser.add_argument("--smooth1", type=int, default=3, help="First EMA span (default: 3)")
+    smi_parser.add_argument("--smooth2", type=int, default=3, help="Second EMA span (default: 3)")
+    smi_parser.add_argument("--signal", type=int, default=10, help="Signal EMA span (default: 10)")
+    smi_parser.add_argument("--level", type=float, default=40.0,
+                            help="Overbought/oversold level (default: 40)")
+    smi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- mcginley subcommand ---
+    mcg_parser = subparsers.add_parser(
+        "mcginley",
+        help="McGinley Dynamic: adaptive MA, price side, slope and cross recency",
+    )
+    mcg_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    mcg_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    mcg_parser.add_argument("--period", type=int, default=14, help="Smoothing constant (default: 14)")
+    mcg_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -12697,6 +12724,117 @@ def cmd_rwi(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_smi(args: argparse.Namespace) -> int:
+    """Report the Stochastic Momentum Index zone and its latest signal-line cross.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import stochastic_momentum_index
+
+    spans = (args.period, args.smooth1, args.smooth2, args.signal)
+    if min(spans) < 1 or args.level <= 0:
+        print("Error: need --period/--smooth1/--smooth2/--signal >= 1 and --level > 0")
+        return 1
+    cols = [args.high_col, args.low_col, args.close_col]
+    df = _load_clean_ohlc(args, cols, args.period + 2)
+    if df is None:
+        return 1
+
+    out = stochastic_momentum_index(
+        df, high_col=args.high_col, low_col=args.low_col, close_col=args.close_col,
+        period=args.period, smooth1=args.smooth1, smooth2=args.smooth2, signal=args.signal,
+    ).drop_nulls(["smi", "smi_signal"])
+    smi, sig = out["smi"].to_list(), out["smi_signal"].to_list()
+    cross_dir, cross_ago, _ = _last_cross([a - b for a, b in zip(smi, sig)])
+    zone = ("overbought" if smi[-1] >= args.level
+            else "oversold" if smi[-1] <= -args.level else "neutral")
+    # a cross on the extreme side of the zero line is the classic SMI entry
+    setup = None
+    if cross_ago == 0:
+        if cross_dir == "up" and smi[-1] < 0:
+            setup = "buy"
+        elif cross_dir == "down" and smi[-1] > 0:
+            setup = "sell"
+    result = {
+        "n_bars": df.height,
+        "smi": smi[-1],
+        "smi_signal": sig[-1],
+        "zone": zone,
+        "last_signal_cross": cross_dir,
+        "bars_since_signal_cross": cross_ago,
+        "setup": setup,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Stochastic Momentum Index ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}   Smooth: {args.smooth1}/{args.smooth2}   "
+          f"Signal: {args.signal}")
+    print(f"SMI: {smi[-1]:+.2f}   Signal: {sig[-1]:+.2f}   Zone: {zone.upper()} (+/-{args.level:g})")
+    print("Signal cross: " + (f"{cross_dir.upper()} {cross_ago} bars ago" if cross_dir else "none")
+          + (f"   Setup: {setup.upper()}" if setup else ""))
+    print()
+    return 0
+
+
+def cmd_mcginley(args: argparse.Namespace) -> int:
+    """Report price vs the McGinley Dynamic, its slope and the latest cross.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import mcginley_dynamic
+
+    if args.period < 1:
+        print("Error: need --period >= 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.period + 2)
+    if df is None:
+        return 1
+
+    md = mcginley_dynamic(df, close_col=args.close_col, period=args.period)["mcginley"].to_list()
+    closes = df[args.close_col].to_list()
+    # skip the warmup where md still sits near the seed close
+    gaps = [c - m for c, m in zip(closes[args.period:], md[args.period:])]
+    cross_dir, cross_ago, _ = _last_cross(gaps)
+    result = {
+        "n_bars": df.height,
+        "close": closes[-1],
+        "mcginley": md[-1],
+        "distance_pct": closes[-1] / md[-1] - 1,
+        "price_side": "above" if gaps[-1] > 0 else "below" if gaps[-1] < 0 else "on",
+        "slope": "up" if md[-1] > md[-2] else "down" if md[-1] < md[-2] else "flat",
+        "last_cross": cross_dir,
+        "bars_since_cross": cross_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== McGinley Dynamic ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"Close: {closes[-1]:,.4f}   McGinley: {md[-1]:,.4f}   "
+          f"Distance: {result['distance_pct']:+.2%}")
+    print(f"Price {result['price_side'].upper()} the line   Slope: {result['slope'].upper()}")
+    print("Cross: " + (f"{cross_dir.upper()} {cross_ago} bars ago" if cross_dir else "none"))
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -14305,6 +14443,8 @@ COMMANDS = {
         "bop": cmd_bop,
         "vhf": cmd_vhf,
         "rwi": cmd_rwi,
+        "smi": cmd_smi,
+        "mcginley": cmd_mcginley,
         "confluence": cmd_confluence,
 }
 

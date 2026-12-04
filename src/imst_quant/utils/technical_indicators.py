@@ -2507,3 +2507,85 @@ def random_walk_index(
         pl.when(ready).then(pl.max_horizontal(ups)).alias("rwi_high"),
         pl.when(ready).then(pl.max_horizontal(downs)).alias("rwi_low"),
     )
+
+
+def stochastic_momentum_index(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    close_col: str = "close",
+    period: int = 10,
+    smooth1: int = 3,
+    smooth2: int = 3,
+    signal: int = 10,
+) -> pl.DataFrame:
+    """Stochastic Momentum Index (Blau): close relative to the range midpoint.
+
+    ``d = close - (HH + LL) / 2`` and ``r = HH - LL`` over ``period`` bars;
+    ``smi = 100 * EMA(EMA(d)) / (0.5 * EMA(EMA(r)))`` with spans ``smooth1``
+    then ``smooth2``. Bounded in [-100, 100]; +/-40 are the usual
+    overbought/oversold lines. ``smi_signal`` is an EMA of span ``signal``.
+    A zero range yields 0.
+
+    Args:
+        df: OHLC DataFrame, oldest first.
+        high_col, low_col, close_col: Column names.
+        period: High/low lookback (>= 1).
+        smooth1, smooth2, signal: EMA spans (>= 1).
+
+    Returns:
+        DataFrame with added ``smi`` and ``smi_signal``; null during warmup.
+    """
+    for name, val in (("period", period), ("smooth1", smooth1),
+                      ("smooth2", smooth2), ("signal", signal)):
+        if val < 1:
+            raise ValueError(f"{name} must be >= 1, got {val}")
+
+    h, lo, c = (pl.col(x).cast(pl.Float64) for x in (high_col, low_col, close_col))
+    hh, ll = h.rolling_max(period), lo.rolling_min(period)
+
+    def dbl(e: pl.Expr) -> pl.Expr:
+        return e.ewm_mean(span=smooth1, adjust=False).ewm_mean(span=smooth2, adjust=False)
+
+    smi = 100 * _safe_ratio(dbl(c - (hh + ll) / 2), 0.5 * dbl(hh - ll), 0.0)
+    out = df.with_columns(smi.alias("smi"))
+    return out.with_columns(pl.col("smi").ewm_mean(span=signal, adjust=False).alias("smi_signal"))
+
+
+def mcginley_dynamic(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    period: int = 14,
+) -> pl.DataFrame:
+    """McGinley Dynamic: a moving average that speeds up when price runs away.
+
+    ``md[0] = close[0]`` and
+    ``md[t] = md[t-1] + (close - md[t-1]) / (period * (close / md[t-1]) ** 4)``.
+    The fourth-power term makes the line chase falling prices faster than
+    rising ones, cutting the lag of a plain EMA in selloffs.
+
+    Args:
+        df: DataFrame with a positive close column, oldest first.
+        close_col: Column name.
+        period: Smoothing constant (>= 1).
+
+    Returns:
+        DataFrame with added ``mcginley``.
+
+    Example:
+        >>> df = pl.DataFrame({"close": [10.0, 10.0, 10.0]})
+        >>> mcginley_dynamic(df, period=5)["mcginley"].to_list()
+        [10.0, 10.0, 10.0]
+    """
+    if period < 1:
+        raise ValueError(f"period must be >= 1, got {period}")
+
+    closes = df[close_col].cast(pl.Float64).to_list()
+    md, out = None, []
+    for c in closes:  # ponytail: recursive, plain loop; numba if it ever shows up in a profile
+        if c is None or md is None or md <= 0:
+            md = c
+        else:
+            md = md + (c - md) / (period * (c / md) ** 4)
+        out.append(md)
+    return df.with_columns(pl.Series("mcginley", out, dtype=pl.Float64))
