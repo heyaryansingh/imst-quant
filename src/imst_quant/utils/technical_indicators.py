@@ -2589,3 +2589,82 @@ def mcginley_dynamic(
             md = md + (c - md) / (period * (c / md) ** 4)
         out.append(md)
     return df.with_columns(pl.Series("mcginley", out, dtype=pl.Float64))
+
+
+def chande_kroll_stop(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    close_col: str = "close",
+    period: int = 10,
+    multiplier: float = 1.0,
+    stop_period: int = 9,
+) -> pl.DataFrame:
+    """Chande Kroll Stop: volatility trailing stops for longs and shorts.
+
+    ``first_high = HH(period) - multiplier * ATR(period)`` and
+    ``first_low = LL(period) + multiplier * ATR(period)``; then
+    ``ck_stop_short = max(first_high, stop_period)`` and
+    ``ck_stop_long = min(first_low, stop_period)``. Close above both lines is
+    bullish, below both bearish, between them undecided. ATR is Wilder's.
+
+    Args:
+        df: OHLC DataFrame, oldest first.
+        high_col, low_col, close_col: Column names.
+        period: High/low and ATR window (>= 1).
+        multiplier: ATR multiple (>= 0).
+        stop_period: Window for the second max/min pass (>= 1).
+
+    Returns:
+        DataFrame with added ``ck_stop_long`` and ``ck_stop_short``.
+    """
+    if period < 1 or stop_period < 1:
+        raise ValueError(f"period and stop_period must be >= 1, got {period}, {stop_period}")
+    if multiplier < 0:
+        raise ValueError(f"multiplier must be >= 0, got {multiplier}")
+
+    a = atr(df.select(high_col, low_col, close_col), high_col=high_col, low_col=low_col,
+            close_col=close_col, window=period)["atr"]
+    h, lo = pl.col(high_col).cast(pl.Float64), pl.col(low_col).cast(pl.Float64)
+    first_high = h.rolling_max(period) - multiplier * a
+    first_low = lo.rolling_min(period) + multiplier * a
+    return df.with_columns(
+        first_low.rolling_min(stop_period).alias("ck_stop_long"),
+        first_high.rolling_max(stop_period).alias("ck_stop_short"),
+    )
+
+
+def elder_impulse(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    ema_period: int = 13,
+    fast: int = 12,
+    slow: int = 26,
+    signal: int = 9,
+) -> pl.DataFrame:
+    """Elder Impulse System: bar colour from trend inertia and momentum.
+
+    ``+1`` (green) when both the EMA and the MACD histogram rose versus the
+    prior bar, ``-1`` (red) when both fell, ``0`` (blue) otherwise. Elder's rule:
+    no new shorts on green, no new longs on red.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Column name.
+        ema_period: Trend EMA span (>= 1).
+        fast, slow, signal: MACD spans (fast < slow).
+
+    Returns:
+        DataFrame with added ``impulse`` (Int8); null on the first bar.
+    """
+    if ema_period < 1 or signal < 1 or not 1 <= fast < slow:
+        raise ValueError("need ema_period, signal >= 1 and 1 <= fast < slow")
+
+    hist = macd(df.select(close_col), price_col=close_col, fast=fast, slow=slow,
+                signal=signal)["macd_histogram"]
+    ema = pl.col(close_col).cast(pl.Float64).ewm_mean(span=ema_period, adjust=False)
+    up = (ema.diff() > 0) & (hist.diff() > 0)
+    down = (ema.diff() < 0) & (hist.diff() < 0)
+    impulse = pl.when(up).then(1).when(down).then(-1).otherwise(0)
+    return df.with_columns(
+        pl.when(ema.diff().is_null()).then(None).otherwise(impulse).cast(pl.Int8).alias("impulse"))

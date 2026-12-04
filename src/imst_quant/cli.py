@@ -2807,6 +2807,33 @@ Examples:
     mcg_parser.add_argument("--period", type=int, default=14, help="Smoothing constant (default: 14)")
     mcg_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- kroll subcommand ---
+    kroll_parser = subparsers.add_parser(
+        "kroll",
+        help="Chande Kroll Stop: ATR trailing stops, bias and distance to the active stop",
+    )
+    kroll_parser.add_argument("--data", required=True, help="Parquet file with high/low/close columns")
+    kroll_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    kroll_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    kroll_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    kroll_parser.add_argument("--period", type=int, default=10, help="High/low and ATR window (default: 10)")
+    kroll_parser.add_argument("--multiplier", type=float, default=1.0, help="ATR multiple (default: 1.0)")
+    kroll_parser.add_argument("--stop-period", type=int, default=9, help="Second-pass window (default: 9)")
+    kroll_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- impulse subcommand ---
+    imp_parser = subparsers.add_parser(
+        "impulse",
+        help="Elder Impulse System: green/red/blue bar colour, streak and allowed trade side",
+    )
+    imp_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    imp_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    imp_parser.add_argument("--ema", type=int, default=13, help="Trend EMA span (default: 13)")
+    imp_parser.add_argument("--fast", type=int, default=12, help="MACD fast span (default: 12)")
+    imp_parser.add_argument("--slow", type=int, default=26, help="MACD slow span (default: 26)")
+    imp_parser.add_argument("--signal", type=int, default=9, help="MACD signal span (default: 9)")
+    imp_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -12835,6 +12862,124 @@ def cmd_mcginley(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_kroll(args: argparse.Namespace) -> int:
+    """Report the Chande Kroll Stop bias, the active stop and how far price is from it.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import chande_kroll_stop
+
+    if args.period < 1 or args.stop_period < 1 or args.multiplier < 0:
+        print("Error: need --period, --stop-period >= 1 and --multiplier >= 0")
+        return 1
+    cols = [args.high_col, args.low_col, args.close_col]
+    df = _load_clean_ohlc(args, cols, args.period + args.stop_period + 1)
+    if df is None:
+        return 1
+
+    out = chande_kroll_stop(
+        df, high_col=args.high_col, low_col=args.low_col, close_col=args.close_col,
+        period=args.period, multiplier=args.multiplier, stop_period=args.stop_period,
+    ).drop_nulls(["ck_stop_long", "ck_stop_short"])
+    close, long_stop, short_stop = (out[c].to_list() for c in
+                                    (args.close_col, "ck_stop_long", "ck_stop_short"))
+
+    def bias_at(i: int) -> str:
+        if close[i] > max(long_stop[i], short_stop[i]):
+            return "bullish"
+        if close[i] < min(long_stop[i], short_stop[i]):
+            return "bearish"
+        return "undecided"
+
+    bias = bias_at(-1)
+    streak = 1
+    while streak < len(close) and bias_at(-1 - streak) == bias:
+        streak += 1
+    # longs trail under the higher line, shorts above the lower line
+    stop = max(long_stop[-1], short_stop[-1]) if bias == "bullish" else (
+        min(long_stop[-1], short_stop[-1]) if bias == "bearish" else None)
+    result = {
+        "n_bars": df.height,
+        "close": close[-1],
+        "stop_long": long_stop[-1],
+        "stop_short": short_stop[-1],
+        "bias": bias,
+        "bias_streak": streak,
+        "active_stop": stop,
+        "stop_distance_pct": abs(close[-1] / stop - 1) if stop else None,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Chande Kroll Stop ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}   x{args.multiplier:g} ATR   "
+          f"Stop period: {args.stop_period}")
+    print(f"Close: {close[-1]:,.4f}   Stop long: {long_stop[-1]:,.4f}   "
+          f"Stop short: {short_stop[-1]:,.4f}")
+    print(f"Bias: {bias.upper()} for {streak} bars"
+          + (f"   Active stop {stop:,.4f} ({result['stop_distance_pct']:.2%} away)" if stop else ""))
+    print()
+    return 0
+
+
+def cmd_impulse(args: argparse.Namespace) -> int:
+    """Report the Elder Impulse colour, how long it has held and the allowed side.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import elder_impulse
+
+    if args.ema < 1 or args.signal < 1 or not 1 <= args.fast < args.slow:
+        print("Error: need --ema, --signal >= 1 and 1 <= --fast < --slow")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.slow + args.signal)
+    if df is None:
+        return 1
+
+    vals = elder_impulse(df, close_col=args.close_col, ema_period=args.ema, fast=args.fast,
+                         slow=args.slow, signal=args.signal)["impulse"].drop_nulls().to_list()
+    streak = 1
+    while streak < len(vals) and vals[-1 - streak] == vals[-1]:
+        streak += 1
+    recent = vals[-20:]
+    colour = {1: "green", -1: "red", 0: "blue"}[vals[-1]]
+    result = {
+        "n_bars": df.height,
+        "impulse": vals[-1],
+        "colour": colour,
+        "streak": streak,
+        "allowed": {1: "long only", -1: "short only", 0: "either"}[vals[-1]],
+        "green_share_20": recent.count(1) / len(recent),
+        "red_share_20": recent.count(-1) / len(recent),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Elder Impulse System ===\n")
+    print(f"Bars: {df.height}   EMA: {args.ema}   MACD: {args.fast}/{args.slow}/{args.signal}")
+    print(f"Colour: {colour.upper()} for {streak} bars   Allowed: {result['allowed'].upper()}")
+    print(f"Last {len(recent)} bars: {result['green_share_20']:.0%} green, "
+          f"{result['red_share_20']:.0%} red")
+    print()
+    return 0
+
+
 def cmd_confluence(args: argparse.Namespace) -> int:
     """Report a chop-gated multi-indicator vote on the latest bar.
 
@@ -14445,6 +14590,8 @@ COMMANDS = {
         "rwi": cmd_rwi,
         "smi": cmd_smi,
         "mcginley": cmd_mcginley,
+        "kroll": cmd_kroll,
+        "impulse": cmd_impulse,
         "confluence": cmd_confluence,
 }
 
