@@ -2746,3 +2746,91 @@ def williams_fractals(
     down = pl.all_horizontal([lo < lo.shift(k) for k in offsets])
     return df.with_columns(up.fill_null(False).alias("fractal_up"),
                            down.fill_null(False).alias("fractal_down"))
+
+
+def linear_regression_channel(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    period: int = 50,
+) -> pl.DataFrame:
+    """Rolling least-squares fit of price on time.
+
+    For each bar, fits ``close ~ a + b * t`` over the trailing ``period`` bars
+    (causal) and reports the slope per bar, the fit's R^2 (trend cleanliness),
+    the fitted value at the current bar and the residual standard deviation,
+    which gives the usual +/- k-sigma regression channel.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Column name.
+        period: Fit window (>= 3).
+
+    Returns:
+        DataFrame with added ``lr_slope``, ``lr_r2``, ``lr_fit`` and
+        ``lr_resid_std`` (null for the first ``period - 1`` rows; R^2 is null
+        on a perfectly flat window).
+
+    Example:
+        >>> df = pl.DataFrame({"close": [1.0, 2.0, 3.0, 4.0]})
+        >>> linear_regression_channel(df, period=3)["lr_slope"].to_list()
+        [None, None, 1.0, 1.0]
+    """
+    if period < 3:
+        raise ValueError(f"period must be >= 3, got {period}")
+
+    y = df[close_col].cast(pl.Float64).to_numpy()
+    nulls = [None] * min(period - 1, len(y))
+    if len(y) < period:
+        return df.with_columns(pl.Series(name, nulls, dtype=pl.Float64)
+                               for name in ("lr_slope", "lr_r2", "lr_fit", "lr_resid_std"))
+
+    w = np.lib.stride_tricks.sliding_window_view(y, period)
+    xc = np.arange(period) - (period - 1) / 2  # centred time keeps the fit well conditioned
+    mean = w.mean(axis=1)
+    slope = (w @ xc) / (xc @ xc)
+    resid = w - (mean[:, None] + slope[:, None] * xc)
+    ss_res = (resid ** 2).sum(axis=1)
+    ss_tot = ((w - mean[:, None]) ** 2).sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        r2 = np.where(ss_tot > 0, 1 - ss_res / ss_tot, np.nan)
+    cols = {
+        "lr_slope": slope,
+        "lr_r2": r2,
+        "lr_fit": mean + slope * xc[-1],
+        "lr_resid_std": np.sqrt(ss_res / (period - 2)),
+    }
+    return df.with_columns(
+        pl.Series(name, np.concatenate([np.full(period - 1, np.nan), v]), nan_to_null=True)
+        for name, v in cols.items())
+
+
+def center_of_gravity(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    period: int = 10,
+) -> pl.DataFrame:
+    """Ehlers Center of Gravity oscillator.
+
+    ``cg = (period + 1) / 2 - sum_{i=0}^{period-1} (i + 1) * P[t-i] / sum P[t-i]``,
+    i.e. how far the price-weighted "mass" of the window sits toward the recent
+    end, centred on zero. Rising prices pull the mass forward (cg > 0). The
+    signal line is cg lagged one bar; crosses mark turning points with very
+    little lag.
+
+    Args:
+        df: DataFrame with a positive close column, oldest first.
+        close_col: Column name.
+        period: Window length (>= 2).
+
+    Returns:
+        DataFrame with added ``cog`` and ``cog_signal``.
+    """
+    if period < 2:
+        raise ValueError(f"period must be >= 2, got {period}")
+
+    p = pl.col(close_col).cast(pl.Float64)
+    num = pl.sum_horizontal([(i + 1) * p.shift(i) for i in range(period)])
+    den = p.rolling_sum(period)
+    # sum_horizontal ignores nulls, so gate on the window being full
+    cog = pl.when(den.is_null()).then(None).otherwise((period + 1) / 2 - num / den)
+    return df.with_columns(cog.alias("cog")).with_columns(pl.col("cog").shift(1).alias("cog_signal"))

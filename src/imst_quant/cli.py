@@ -2856,6 +2856,28 @@ Examples:
     frac_parser.add_argument("--span", type=int, default=2, help="Bars on each side (default: 2)")
     frac_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- linreg subcommand ---
+    lr_parser = subparsers.add_parser(
+        "linreg",
+        help="Rolling linear regression channel: slope, R^2 trend quality, channel position (z)",
+    )
+    lr_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    lr_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    lr_parser.add_argument("--period", type=int, default=50, help="Fit window (default: 50)")
+    lr_parser.add_argument("--width", type=float, default=2.0,
+                           help="Channel half-width in residual sigmas (default: 2.0)")
+    lr_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- cog subcommand ---
+    cog_parser = subparsers.add_parser(
+        "cog",
+        help="Ehlers Center of Gravity: oscillator side, signal crosses and cross recency",
+    )
+    cog_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    cog_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    cog_parser.add_argument("--period", type=int, default=10, help="Window length (default: 10)")
+    cog_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- confluence subcommand ---
     conf_parser = subparsers.add_parser(
         "confluence",
@@ -13002,6 +13024,114 @@ def cmd_impulse(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_linreg(args: argparse.Namespace) -> int:
+    """Report the rolling regression trend, its quality and where price sits in the channel.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import linear_regression_channel
+
+    if args.period < 3 or args.width <= 0:
+        print("Error: need --period >= 3 and --width > 0")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.period + 1)
+    if df is None:
+        return 1
+
+    out = linear_regression_channel(df, close_col=args.close_col, period=args.period)
+    last = out.row(-1, named=True)
+    fit, sd, close = last["lr_fit"], last["lr_resid_std"], last[args.close_col]
+    z = (close - fit) / sd if sd > 0 else 0.0
+    r2 = last["lr_r2"] or 0.0
+    slope_pct = last["lr_slope"] / fit if fit else 0.0
+    result = {
+        "n_bars": df.height,
+        "period": args.period,
+        "slope": last["lr_slope"],
+        "slope_pct_per_bar": slope_pct,
+        "r2": r2,
+        "fit": fit,
+        "upper": fit + args.width * sd,
+        "lower": fit - args.width * sd,
+        "z": z,
+        # ponytail: fixed R^2 cut-offs; tune per asset if they misclassify
+        "trend": ("none" if r2 < 0.3 else "up" if slope_pct > 0 else "down"),
+        "position": ("above channel" if z > args.width else "below channel" if z < -args.width
+                     else "upper half" if z > 0 else "lower half"),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Linear Regression Channel ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"Slope: {last['lr_slope']:,.4f}/bar ({slope_pct:+.3%})   R^2: {r2:.2f}   "
+          f"Trend: {result['trend'].upper()}")
+    print(f"Channel: {result['lower']:,.4f} / {fit:,.4f} / {result['upper']:,.4f}")
+    print(f"Close: {close:,.4f}   z: {z:+.2f}   ({result['position']})")
+    print()
+    return 0
+
+
+def cmd_cog(args: argparse.Namespace) -> int:
+    """Report the Center of Gravity oscillator, its signal cross and how recent it was.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import center_of_gravity
+
+    if args.period < 2:
+        print("Error: need --period >= 2")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.period + 2)
+    if df is None:
+        return 1
+
+    out = center_of_gravity(df, close_col=args.close_col, period=args.period).drop_nulls(
+        ["cog", "cog_signal"])
+    cog, sig = out["cog"].to_list(), out["cog_signal"].to_list()
+    diff = [c - s for c, s in zip(cog, sig, strict=True)]
+    cross, bars_ago = None, None
+    for i in range(len(diff) - 1, 0, -1):
+        if (diff[i] > 0) != (diff[i - 1] > 0):
+            cross, bars_ago = ("bullish" if diff[i] > 0 else "bearish"), len(diff) - 1 - i
+            break
+    result = {
+        "n_bars": df.height,
+        "cog": cog[-1],
+        "signal": sig[-1],
+        "side": "above zero" if cog[-1] > 0 else "below zero",
+        "momentum": "rising" if diff[-1] > 0 else "falling",
+        "last_cross": cross,
+        "cross_bars_ago": bars_ago,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Center of Gravity ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"CG: {cog[-1]:+.4f}   Signal: {sig[-1]:+.4f}   {result['momentum'].upper()}, {result['side']}")
+    if cross:
+        print(f"Last cross: {cross.upper()} {bars_ago} bars ago")
+    print()
+    return 0
+
+
 def cmd_alligator(args: argparse.Namespace) -> int:
     """Report the Williams Alligator state and how long it has held.
 
@@ -14734,6 +14864,8 @@ COMMANDS = {
         "impulse": cmd_impulse,
         "alligator": cmd_alligator,
         "fractals": cmd_fractals,
+        "linreg": cmd_linreg,
+        "cog": cmd_cog,
         "confluence": cmd_confluence,
 }
 
