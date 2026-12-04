@@ -2926,6 +2926,28 @@ Examples:
     safezone_parser.add_argument("--hold", type=int, default=3, help="Ratchet bars (default: 3)")
     safezone_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- vidya subcommand ---
+    vidya_parser = subparsers.add_parser(
+        "vidya",
+        help="Chande VIDYA: CMO-adaptive average, trend strength, price side and cross recency",
+    )
+    vidya_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    vidya_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    vidya_parser.add_argument("--period", type=int, default=20, help="Base EMA period (default: 20)")
+    vidya_parser.add_argument("--cmo-period", type=int, default=9, help="CMO window (default: 9)")
+    vidya_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- ift-rsi subcommand ---
+    iftrsi_parser = subparsers.add_parser(
+        "ift-rsi",
+        help="Inverse Fisher RSI: -1..+1 oscillator with Ehlers -0.5 buy / +0.5 sell crosses",
+    )
+    iftrsi_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    iftrsi_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    iftrsi_parser.add_argument("--period", type=int, default=5, help="RSI period (default: 5)")
+    iftrsi_parser.add_argument("--smooth", type=int, default=9, help="WMA smoothing (default: 9)")
+    iftrsi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- rvi subcommand ---
     rvi_parser = subparsers.add_parser(
         "rvi",
@@ -13435,6 +13457,112 @@ def cmd_safezone(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_vidya(args: argparse.Namespace) -> int:
+    """Report Chande's VIDYA, the current CMO-based speed and price side.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import chande_momentum, vidya
+
+    if args.period < 1 or args.cmo_period < 1:
+        print("Error: need --period >= 1 and --cmo-period >= 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.cmo_period + 2)
+    if df is None:
+        return 1
+
+    out = vidya(df, close_col=args.close_col, period=args.period, cmo_period=args.cmo_period)
+    cmo = chande_momentum(df, close_col=args.close_col, period=args.cmo_period)["cmo"][-1]
+    out = out.drop_nulls("vidya")
+    close, v = out[args.close_col].to_list(), out["vidya"].to_list()
+    diff = [c - x for c, x in zip(close, v)]
+    result = {
+        "n_bars": df.height,
+        "close": close[-1],
+        "vidya": v[-1],
+        "cmo": cmo,
+        "speed": abs(cmo) / 100 * 2 / (args.period + 1),
+        "side": "above" if diff[-1] > 0 else "below" if diff[-1] < 0 else "at",
+        "slope": "rising" if v[-1] > v[-2] else "falling" if v[-1] < v[-2] else "flat",
+        "regime": "trending" if abs(cmo) >= 50 else "choppy" if abs(cmo) < 20 else "mixed",
+        "bars_since_cross": _bars_since_sign_change(diff),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== VIDYA ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}   CMO period: {args.cmo_period}")
+    print(f"Close: {close[-1]:.4f}   VIDYA: {v[-1]:.4f} ({result['slope']})   "
+          f"CMO: {cmo:+.1f} ({result['regime']})")
+    since = result["bars_since_cross"]
+    print(f"Price {result['side'].upper()} VIDYA" + (f" for {since} bars" if since is not None else " (no cross yet)"))
+    print()
+    return 0
+
+
+def cmd_ift_rsi(args: argparse.Namespace) -> int:
+    """Report the Inverse Fisher RSI, its zone and the latest Ehlers signal.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import inverse_fisher_rsi
+
+    if args.period < 1 or args.smooth < 1:
+        print("Error: need --period >= 1 and --smooth >= 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.period + args.smooth + 1)
+    if df is None:
+        return 1
+
+    vals = inverse_fisher_rsi(df, close_col=args.close_col, period=args.period,
+                              smooth=args.smooth)["ift_rsi"].drop_nulls().to_list()
+    if len(vals) < 2:
+        print("Error: not enough bars after RSI/WMA warm-up")
+        return 1
+    signal, signal_bars = None, None
+    for i in range(1, len(vals)):
+        if vals[i - 1] < -0.5 <= vals[i]:
+            signal, signal_bars = "buy", len(vals) - 1 - i
+        elif vals[i - 1] > 0.5 >= vals[i]:
+            signal, signal_bars = "sell", len(vals) - 1 - i
+    now = vals[-1]
+    result = {
+        "n_bars": df.height,
+        "ift_rsi": now,
+        "zone": "overbought" if now > 0.5 else "oversold" if now < -0.5 else "neutral",
+        "last_signal": signal,
+        "signal_bars_ago": signal_bars,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Inverse Fisher RSI ===\n")
+    print(f"Bars: {df.height}   RSI period: {args.period}   Smooth: {args.smooth}")
+    print(f"IFT-RSI: {now:+.3f}   Zone: {result['zone'].upper()}")
+    if signal:
+        print(f"Last signal: {signal.upper()} {signal_bars} bars ago")
+    else:
+        print("Last signal: none")
+    print()
+    return 0
+
+
 def cmd_rvi(args: argparse.Namespace) -> int:
     """Report the Dorsey Relative Volatility Index, its zone and 50-line cross.
 
@@ -15383,6 +15511,8 @@ COMMANDS = {
         "tema": cmd_tema,
         "wad": cmd_wad,
         "safezone": cmd_safezone,
+        "vidya": cmd_vidya,
+        "ift-rsi": cmd_ift_rsi,
         "confluence": cmd_confluence,
 }
 

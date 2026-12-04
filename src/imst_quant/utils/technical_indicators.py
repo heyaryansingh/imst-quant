@@ -3100,3 +3100,69 @@ def elder_safezone(
     long_stop = (lo - mult * avg_pen(down)).shift(1).rolling_max(hold)
     short_stop = (h + mult * avg_pen(up)).shift(1).rolling_min(hold)
     return df.with_columns(long_stop.alias("safezone_long"), short_stop.alias("safezone_short"))
+
+
+def vidya(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    period: int = 20,
+    cmo_period: int = 9,
+) -> pl.DataFrame:
+    """Chande's Variable Index Dynamic Average (VIDYA).
+
+    An EMA whose smoothing constant is scaled by trend strength:
+    ``vidya = vidya_prev + alpha * k * (close - vidya_prev)`` with
+    ``alpha = 2 / (period + 1)`` and ``k = |CMO(cmo_period)| / 100``. Strong
+    one-way moves let it track price; choppy markets freeze it.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Close column name.
+        period: Base EMA period (>= 1).
+        cmo_period: Chande Momentum window (>= 1).
+
+    Returns:
+        DataFrame with added ``vidya`` (seeded with the close on the first bar
+        with a defined CMO; null before that).
+    """
+    if period < 1 or cmo_period < 1:
+        raise ValueError(f"period and cmo_period must be >= 1, got {period}, {cmo_period}")
+
+    k = chande_momentum(df, close_col=close_col, period=cmo_period)["cmo"].abs().to_numpy() / 100
+    closes = df[close_col].cast(pl.Float64).to_numpy()
+    alpha = 2 / (period + 1)
+    out = np.full(len(closes), np.nan)
+    if len(closes) > cmo_period:
+        out[cmo_period] = closes[cmo_period]
+        for i in range(cmo_period + 1, len(closes)):
+            out[i] = out[i - 1] + alpha * k[i] * (closes[i] - out[i - 1])
+    return df.with_columns(pl.Series("vidya", out).fill_nan(None))
+
+
+def inverse_fisher_rsi(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    period: int = 5,
+    smooth: int = 9,
+) -> pl.DataFrame:
+    """Inverse Fisher Transform of RSI (Ehlers).
+
+    ``x = WMA(0.1 * (RSI - 50), smooth)`` then ``ift = tanh(x)``, which pushes
+    RSI readings toward -1/+1 so turns become sharp. Ehlers' rule: buy when IFT
+    crosses up through -0.5, sell when it crosses down through +0.5.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Close column name.
+        period: RSI period (>= 1).
+        smooth: WMA smoothing window (>= 1).
+
+    Returns:
+        DataFrame with added ``ift_rsi`` in [-1, 1].
+    """
+    if period < 1 or smooth < 1:
+        raise ValueError(f"period and smooth must be >= 1, got {period}, {smooth}")
+
+    r = rsi(df.select(pl.col(close_col)), price_col=close_col, period=period)["rsi"]
+    x = pl.DataFrame({"v": 0.1 * (r - 50)}).select(_wma(pl.col("v"), smooth).tanh().alias("v"))["v"]
+    return df.with_columns(x.alias("ift_rsi"))
