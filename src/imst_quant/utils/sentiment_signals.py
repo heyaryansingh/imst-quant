@@ -133,8 +133,11 @@ def sentiment_momentum_signal(
         )
     )
 
+    # NaN sorts above every number in Polars, so non-finite momentum must mean flat.
     result = result.with_columns(
-        pl.when(pl.col("sentiment_momentum") >= momentum_threshold)
+        pl.when(~pl.col("sentiment_momentum").cast(pl.Float64).is_finite().fill_null(False))
+        .then(0)
+        .when(pl.col("sentiment_momentum") >= momentum_threshold)
         .then(1)
         .when(pl.col("sentiment_momentum") <= -momentum_threshold)
         .then(-1)
@@ -167,12 +170,16 @@ def sentiment_extreme_signal(
         - sentiment_extreme: Boolean flag for extreme sentiment
         - contrarian_signal: -1 at extreme highs (sell), 1 at extreme lows (buy), 0 otherwise
     """
+    # A NaN score would compare >= extreme_high (NaN sorts high) and fire a sell.
+    finite = pl.col(sentiment_col).cast(pl.Float64).is_finite().fill_null(False)
     result = df.with_columns(
         (
-            (pl.col(sentiment_col) >= extreme_high)
-            | (pl.col(sentiment_col) <= extreme_low)
+            finite
+            & ((pl.col(sentiment_col) >= extreme_high) | (pl.col(sentiment_col) <= extreme_low))
         ).alias("sentiment_extreme"),
-        pl.when(pl.col(sentiment_col) >= extreme_high)
+        pl.when(~finite)
+        .then(0)
+        .when(pl.col(sentiment_col) >= extreme_high)
         .then(-1)
         .when(pl.col(sentiment_col) <= extreme_low)
         .then(1)
@@ -291,6 +298,12 @@ def composite_sentiment_signal(
         + pl.col("contrarian_signal") * weights.get("contrarian", 0.15)
         + pl.col("crossover_signal") * weights.get("crossover", 0.15)
     )
+
+    # min_confidence must gate the whole composite, not just the threshold leg.
+    if confidence_col and confidence_col in df.columns:
+        conf = pl.col(confidence_col).cast(pl.Float64)
+        confident = (conf >= config.min_confidence).fill_null(False) & ~conf.is_nan()
+        composite = pl.when(confident).then(composite).otherwise(0.0)
 
     result = result.with_columns(
         composite.alias("composite_sentiment_score"),
