@@ -283,6 +283,7 @@ def calculate_all_metrics(
         Dictionary with keys: sharpe, sortino, max_drawdown, var, calmar,
         omega, gain_to_pain, burke, tail_ratio, rachev, upside_potential,
         ulcer_index, martin, pain, sterling, max_dd_duration (bars),
+        profit_factor, common_sense,
         total_return, annualized_return, volatility. Ratios with no
         downside (no losses / empty left tail) can be ``inf``.
 
@@ -323,6 +324,8 @@ def calculate_all_metrics(
         "pain": pain_ratio(ret_series, risk_free_rate, periods_per_year),
         "sterling": sterling_ratio(ret_series, risk_free_rate, periods_per_year),
         "max_dd_duration": float(max_drawdown_duration(ret_series)),
+        "profit_factor": profit_factor(ret_series),
+        "common_sense": common_sense_ratio(ret_series),
         "total_return": total_return,
         "annualized_return": annualized_return,
         "volatility": volatility,
@@ -779,3 +782,41 @@ def max_drawdown_duration(
         cur = cur + 1 if d > 0 else 0
         longest = max(longest, cur)
     return longest
+
+
+def profit_factor(
+    returns: Union[pl.Series, pl.DataFrame],
+    return_col: str = "returns",
+) -> float:
+    """Sum of winning-period returns over the absolute sum of losing-period returns.
+
+    Returns:
+        Profit factor; ``inf`` with gains and no losses, 0.0 with no gains.
+    """
+    r = _clean_returns(returns, return_col).to_numpy()
+    gains = float(r[r > 0].sum())
+    losses = float(-r[r < 0].sum())
+    if losses == 0:
+        return float("inf") if gains > 0 else 0.0
+    return gains / losses
+
+
+def common_sense_ratio(
+    returns: Union[pl.Series, pl.DataFrame],
+    return_col: str = "returns",
+) -> float:
+    """Common Sense Ratio: profit factor times tail ratio (95th/5th percentile tails).
+
+    Above 1 means the strategy both wins more than it loses overall and has a
+    fatter right tail than left; below 1 flags an edge that relies on rare
+    large losses never arriving (short-vol / picking up pennies profiles).
+
+    Returns:
+        Common sense ratio; ``inf`` if either factor is unbounded, 0.0 if
+        either is zero.
+    """
+    pf = profit_factor(returns, return_col)
+    tr = calculate_tail_ratio(returns, return_col=return_col)
+    if pf == 0 or tr == 0:
+        return 0.0
+    return float(pf * tr)

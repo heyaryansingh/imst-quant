@@ -6317,6 +6317,8 @@ def cmd_risk_metrics(args: argparse.Namespace) -> int:
             print(f"Upside Potential:    {metrics['upside_potential']:>10.3f}")
             print(f"Tail Ratio (95/5):   {metrics['tail_ratio']:>10.3f}")
             print(f"Rachev Ratio (5%):   {metrics['rachev']:>10.3f}")
+            print(f"Profit Factor:       {metrics['profit_factor']:>10.3f}")
+            print(f"Common Sense Ratio:  {metrics['common_sense']:>10.3f}")
             print()
             print(f"Max Drawdown:        {metrics['max_drawdown']:>10.2%}")
             print(f"Ulcer Index:         {metrics['ulcer_index']:>10.2%}")
