@@ -2991,6 +2991,30 @@ Examples:
     tii_parser.add_argument("--period", type=int, default=60, help="SMA period (default: 60)")
     tii_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- heikin-ashi subcommand ---
+    ha_parser = subparsers.add_parser(
+        "heikin-ashi",
+        help="Heikin-Ashi candles: color streak, wickless strong bars and indecision",
+    )
+    ha_parser.add_argument("--data", required=True, help="Parquet file with OHLC columns")
+    ha_parser.add_argument("--open-col", default="open", help="Open column (default: open)")
+    ha_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    ha_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    ha_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    ha_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- frama subcommand ---
+    frama_parser = subparsers.add_parser(
+        "frama",
+        help="Fractal Adaptive MA: fractal dimension, adaptive speed, price side and cross recency",
+    )
+    frama_parser.add_argument("--data", required=True, help="Parquet file with high/low/close columns")
+    frama_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    frama_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    frama_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    frama_parser.add_argument("--period", type=int, default=16, help="Even lookback (default: 16)")
+    frama_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- rvi subcommand ---
     rvi_parser = subparsers.add_parser(
         "rvi",
@@ -13806,6 +13830,117 @@ def cmd_tii(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_heikin_ashi(args: argparse.Namespace) -> int:
+    """Report the latest Heikin-Ashi candle, its type and the current color streak.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import heikin_ashi
+
+    cols = [args.open_col, args.high_col, args.low_col, args.close_col]
+    df = _load_clean_ohlc(args, cols, 2)
+    if df is None:
+        return 1
+
+    ha = heikin_ashi(df, *cols)
+    o, h, l, c = (ha[x].to_list() for x in ("ha_open", "ha_high", "ha_low", "ha_close"))
+    diff = [cc - oo for cc, oo in zip(c, o)]
+    color = "green" if diff[-1] > 0 else "red" if diff[-1] < 0 else "doji"
+    streak = next((i for i, d in enumerate(reversed(diff)) if (d > 0) != (diff[-1] > 0) or d == 0), len(diff))
+    rng = h[-1] - l[-1]
+    body = abs(diff[-1])
+    if rng > 0 and body / rng < 0.25:
+        kind = "indecision"
+    elif color == "green" and min(o[-1], c[-1]) == l[-1]:
+        kind = "strong_bull"
+    elif color == "red" and max(o[-1], c[-1]) == h[-1]:
+        kind = "strong_bear"
+    else:
+        kind = {"green": "bull", "red": "bear"}.get(color, "doji")
+    result = {
+        "n_bars": df.height,
+        "ha_open": o[-1],
+        "ha_high": h[-1],
+        "ha_low": l[-1],
+        "ha_close": c[-1],
+        "color": color,
+        "candle": kind,
+        "body_pct_of_range": 100 * body / rng if rng > 0 else 0.0,
+        "streak": streak,
+        "bars_since_flip": _bars_since_sign_change(diff),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Heikin-Ashi ===\n")
+    print(f"Bars: {df.height}")
+    print(f"HA O/H/L/C: {o[-1]:.4f} / {h[-1]:.4f} / {l[-1]:.4f} / {c[-1]:.4f}")
+    print(f"Candle: {kind.replace('_', ' ').upper()}   Body: {result['body_pct_of_range']:.0f}% of range")
+    print(f"Color streak: {result['streak']} {color} bars")
+    print()
+    return 0
+
+
+def cmd_frama(args: argparse.Namespace) -> int:
+    """Report FRAMA, its fractal dimension and adaptive speed, and price side.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import frama
+
+    if args.period < 2 or args.period % 2:
+        print("Error: need an even --period >= 2")
+        return 1
+    df = _load_clean_ohlc(args, [args.high_col, args.low_col, args.close_col], args.period + 1)
+    if df is None:
+        return 1
+
+    out = frama(df, args.high_col, args.low_col, args.close_col, args.period).drop_nulls("frama")
+    close, f = out[args.close_col].to_list(), out["frama"].to_list()
+    dim = out["frama_dim"][-1]
+    diff = [cc - x for cc, x in zip(close, f)]
+    result = {
+        "n_bars": df.height,
+        "close": close[-1],
+        "frama": f[-1],
+        "fractal_dim": dim,
+        "alpha": out["frama_alpha"][-1],
+        "regime": "trending" if dim < 1.4 else "choppy" if dim > 1.6 else "mixed",
+        "distance_pct": 100 * diff[-1] / f[-1],
+        "side": "above" if diff[-1] > 0 else "below" if diff[-1] < 0 else "at",
+        "slope": "rising" if f[-1] > f[-2] else "falling" if f[-1] < f[-2] else "flat",
+        "bars_since_cross": _bars_since_sign_change(diff),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== FRAMA ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"Close: {close[-1]:.4f}   FRAMA: {f[-1]:.4f} ({result['slope']})   "
+          f"Distance: {result['distance_pct']:+.2f}%")
+    print(f"Fractal dim: {dim:.2f} ({result['regime']})   Alpha: {result['alpha']:.3f}")
+    since = result["bars_since_cross"]
+    print(f"Price {result['side'].upper()} FRAMA" + (f" for {since} bars" if since is not None else " (no cross yet)"))
+    print()
+    return 0
+
+
 def cmd_rvi(args: argparse.Namespace) -> int:
     """Report the Dorsey Relative Volatility Index, its zone and 50-line cross.
 
@@ -15758,6 +15893,8 @@ COMMANDS = {
         "ift-rsi": cmd_ift_rsi,
         "alma": cmd_alma,
         "tii": cmd_tii,
+        "heikin-ashi": cmd_heikin_ashi,
+        "frama": cmd_frama,
         "demarker": cmd_demarker,
         "laguerre-rsi": cmd_laguerre_rsi,
         "confluence": cmd_confluence,

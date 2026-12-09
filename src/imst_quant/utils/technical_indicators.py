@@ -3303,3 +3303,86 @@ def trend_intensity_index(
     pos = dev.clip(lower_bound=0).rolling_sum(half)
     neg = (-dev).clip(lower_bound=0).rolling_sum(half)
     return df.with_columns(_safe_ratio(100 * pos, pos + neg, 50.0).alias("tii"))
+
+
+def heikin_ashi(
+    df: pl.DataFrame,
+    open_col: str = "open",
+    high_col: str = "high",
+    low_col: str = "low",
+    close_col: str = "close",
+) -> pl.DataFrame:
+    """Heikin-Ashi candles.
+
+    ``ha_close = (O + H + L + C) / 4``; ``ha_open`` starts at ``(O + C) / 2``
+    and then averages the previous HA open and close; ``ha_high`` /
+    ``ha_low`` are the max / min of the bar high / low and the HA open and close.
+
+    Args:
+        df: DataFrame with OHLC columns, oldest first.
+
+    Returns:
+        DataFrame with added ``ha_open``, ``ha_high``, ``ha_low``, ``ha_close``.
+    """
+    o, h, l, c = (df[x].cast(pl.Float64).to_numpy() for x in (open_col, high_col, low_col, close_col))
+    ha_close = (o + h + l + c) / 4
+    ha_open = np.empty_like(ha_close)
+    if len(ha_close):
+        ha_open[0] = (o[0] + c[0]) / 2
+        for i in range(1, len(ha_close)):
+            ha_open[i] = (ha_open[i - 1] + ha_close[i - 1]) / 2
+    return df.with_columns(
+        pl.Series("ha_open", ha_open),
+        pl.Series("ha_high", np.maximum.reduce([h, ha_open, ha_close])),
+        pl.Series("ha_low", np.minimum.reduce([l, ha_open, ha_close])),
+        pl.Series("ha_close", ha_close),
+    )
+
+
+def frama(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    close_col: str = "close",
+    period: int = 16,
+) -> pl.DataFrame:
+    """Ehlers' Fractal Adaptive Moving Average.
+
+    Over the last ``period`` bars (even), ``N1``/``N2`` are the high-low range
+    of each half divided by ``period / 2`` and ``N3`` the whole range divided by
+    ``period``. Fractal dimension ``D = (ln(N1 + N2) - ln N3) / ln 2`` (1 = trend,
+    2 = noise) sets ``alpha = exp(-4.6 (D - 1))`` clipped to [0.01, 1] and
+    ``frama = alpha * close + (1 - alpha) * frama[-1]``. Flat windows keep the
+    previous alpha.
+
+    Args:
+        df: DataFrame with high/low/close columns, oldest first.
+        period: Lookback (even, >= 2).
+
+    Returns:
+        DataFrame with added ``frama``, ``frama_alpha`` and ``frama_dim``; null
+        for the first ``period - 1`` rows.
+    """
+    if period < 2 or period % 2:
+        raise ValueError(f"period must be an even integer >= 2, got {period}")
+
+    h, l, c = (df[x].cast(pl.Float64).to_numpy() for x in (high_col, low_col, close_col))
+    n, half = len(c), period // 2
+    filt, alphas, dims = (np.full(n, np.nan) for _ in range(3))
+    alpha, dim = 1.0, 1.0
+    for i in range(period - 1, n):
+        a, b = slice(i - period + 1, i - half + 1), slice(i - half + 1, i + 1)
+        n1 = (h[a].max() - l[a].min()) / half
+        n2 = (h[b].max() - l[b].min()) / half
+        n3 = (max(h[a].max(), h[b].max()) - min(l[a].min(), l[b].min())) / period
+        if n1 + n2 > 0 and n3 > 0:
+            dim = (np.log(n1 + n2) - np.log(n3)) / np.log(2)
+            alpha = float(np.clip(np.exp(-4.6 * (dim - 1)), 0.01, 1.0))
+        prev = filt[i - 1] if i > period - 1 else c[i]
+        filt[i], alphas[i], dims[i] = alpha * c[i] + (1 - alpha) * prev, alpha, dim
+    return df.with_columns(
+        pl.Series("frama", filt).fill_nan(None),
+        pl.Series("frama_alpha", alphas).fill_nan(None),
+        pl.Series("frama_dim", dims).fill_nan(None),
+    )
+
