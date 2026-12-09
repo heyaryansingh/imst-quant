@@ -136,10 +136,22 @@ def test_kelly_portfolio_solves_the_covariance_system():
     assert cov @ weights == pytest.approx(expected_returns)
 
 
-def test_kelly_portfolio_falls_back_to_equal_weights_when_singular():
-    weights = kelly_portfolio(np.array([0.1, 0.1]), np.zeros((2, 2)))
+def test_kelly_portfolio_singular_duplicate_assets_split_single_asset_kelly():
+    # Two copies of one asset with negative edge: single-asset Kelly is
+    # mu / var = -0.05 / 0.04 = -1.25, split evenly, never an equal-weight long.
+    weights = kelly_portfolio(np.array([-0.05, -0.05]), np.full((2, 2), 0.04))
 
-    assert weights == pytest.approx(np.array([0.5, 0.5]))
+    assert weights == pytest.approx(np.array([-0.625, -0.625]))
+
+
+def test_kelly_from_sharpe_with_volatility_uses_mu_over_sigma_squared():
+    from imst_quant.utils.kelly_criterion import kelly_from_sharpe
+
+    # mu = 10%, sigma = 20%: f* = 0.1 / 0.04 = 2.5
+    assert kelly_from_sharpe(0.5, fraction=1.0, volatility=0.2) == pytest.approx(2.5)
+    assert kelly_from_sharpe(0.5, fraction=0.5) == pytest.approx(0.0625)  # legacy proxy
+    with pytest.raises(ValueError):
+        kelly_from_sharpe(0.5, volatility=0.0)
 
 
 def test_kelly_portfolio_rejects_a_dimension_mismatch():

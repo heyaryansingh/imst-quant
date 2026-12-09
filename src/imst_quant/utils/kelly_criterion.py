@@ -22,7 +22,7 @@ Example:
     Optimal position size: 8.12%
 """
 
-from typing import Dict, List, Sequence, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import polars as pl
@@ -146,6 +146,7 @@ def fractional_kelly(
 def kelly_from_sharpe(
     sharpe_ratio: float,
     fraction: float = 0.25,
+    volatility: Optional[float] = None,
 ) -> float:
     """Estimate Kelly fraction from Sharpe ratio.
 
@@ -160,11 +161,17 @@ def kelly_from_sharpe(
     Args:
         sharpe_ratio: Sharpe ratio of the strategy.
         fraction: Fractional Kelly multiplier (default: 0.25).
+        volatility: Return volatility in the same units as the Sharpe ratio.
+            When given, uses the exact continuous Kelly leverage
+            f* = mu / sigma^2 = sharpe / volatility. Without it, falls back to
+            Sharpe^2 / 2 (the full-Kelly growth rate, a rough proxy only).
 
     Returns:
         Estimated Kelly percentage.
 
     Example:
+        >>> kelly_from_sharpe(1.0, fraction=1.0, volatility=0.2)  # mu=20%, sigma=20%
+        5.0
         >>> # Sharpe ratio of 1.5, use quarter Kelly
         >>> kelly = kelly_from_sharpe(sharpe_ratio=1.5, fraction=0.25)
         >>> print(f"Position size: {kelly:.2%}")
@@ -172,8 +179,13 @@ def kelly_from_sharpe(
     if sharpe_ratio < 0:
         return 0.0
 
-    # Simplified Kelly approximation from Sharpe
-    full_kelly = (sharpe_ratio ** 2) / 2
+    if volatility is not None:
+        if volatility <= 0:
+            raise ValueError("Volatility must be positive")
+        full_kelly = sharpe_ratio / volatility
+    else:
+        # ponytail: legacy proxy, kept so existing callers don't change size.
+        full_kelly = (sharpe_ratio ** 2) / 2
 
     return float(full_kelly * fraction)
 
@@ -333,20 +345,15 @@ def kelly_portfolio(
         >>> weights = kelly_portfolio(expected_returns, cov_matrix)
         >>> print(f"Kelly weights: {weights}")
     """
+    expected_returns = np.asarray(expected_returns, dtype=float)
+    covariance_matrix = np.asarray(covariance_matrix, dtype=float)
     if expected_returns.shape[0] != covariance_matrix.shape[0]:
         raise ValueError("Dimension mismatch between returns and covariance matrix")
 
-    try:
-        # K = Σ^(-1) * μ
-        inv_cov = np.linalg.inv(covariance_matrix)
-        kelly_weights = inv_cov @ expected_returns
-
-        return kelly_weights
-
-    except np.linalg.LinAlgError:
-        # Singular matrix, return equal weights
-        n = len(expected_returns)
-        return np.ones(n) / n
+    # K = Σ^(-1) * μ. The pseudo-inverse gives the minimum-norm solution when
+    # Σ is singular (duplicate / perfectly collinear assets) instead of a blind
+    # equal-weight long book that ignores the sign of μ.
+    return np.linalg.pinv(covariance_matrix, hermitian=True) @ expected_returns
 
 
 def calculate_kelly_metrics(
