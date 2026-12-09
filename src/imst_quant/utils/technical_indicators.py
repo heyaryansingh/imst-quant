@@ -3236,3 +3236,70 @@ def laguerre_rsi(
             cu, cd = diffs.clip(min=0).sum(), (-diffs).clip(min=0).sum()
             out[i] = cu / (cu + cd) if cu + cd > 0 else 0.5
     return df.with_columns(pl.Series("laguerre_rsi", out))
+
+
+def alma(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    window: int = 9,
+    offset: float = 0.85,
+    sigma: float = 6.0,
+) -> pl.DataFrame:
+    """Arnaud Legoux Moving Average.
+
+    A Gaussian-weighted average whose peak sits ``offset`` of the way through
+    the window toward the newest bar (``m = offset * (window - 1)``,
+    ``s = window / sigma``, ``w_i = exp(-(i - m)^2 / (2 s^2))``). Offset near 1
+    hugs price; near 0 it smooths like an SMA.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Close column name.
+        window: Window length (>= 1).
+        offset: Gaussian peak position in [0, 1].
+        sigma: Gaussian width divisor (> 0); larger is sharper.
+
+    Returns:
+        DataFrame with added ``alma``; null for the first ``window - 1`` rows.
+    """
+    if window < 1 or not 0 <= offset <= 1 or sigma <= 0:
+        raise ValueError(f"need window >= 1, offset in [0, 1], sigma > 0; got {window}, {offset}, {sigma}")
+
+    m, s = offset * (window - 1), window / sigma
+    w = np.exp(-((np.arange(window) - m) ** 2) / (2 * s * s))
+    w /= w.sum()
+    closes = df[close_col].cast(pl.Float64).to_numpy()
+    out = np.full(len(closes), np.nan)
+    if len(closes) >= window:
+        out[window - 1:] = np.lib.stride_tricks.sliding_window_view(closes, window) @ w
+    return df.with_columns(pl.Series("alma", out).fill_nan(None))
+
+
+def trend_intensity_index(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    period: int = 60,
+) -> pl.DataFrame:
+    """M.H. Pee's Trend Intensity Index, in [0, 100].
+
+    ``dev = close - SMA(close, period)``; over the last ``period // 2`` bars
+    ``tii = 100 * sum(dev > 0) / (sum(dev > 0) + sum(|dev < 0|))``. Above 80 is
+    a strong uptrend, below 20 a strong downtrend. No deviation reads 50.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Close column name.
+        period: SMA period (>= 2).
+
+    Returns:
+        DataFrame with added ``tii``; null until ``period + period // 2 - 1`` rows exist.
+    """
+    if period < 2:
+        raise ValueError(f"period must be >= 2, got {period}")
+
+    c = pl.col(close_col).cast(pl.Float64)
+    dev = c - c.rolling_mean(period)
+    half = period // 2
+    pos = dev.clip(lower_bound=0).rolling_sum(half)
+    neg = (-dev).clip(lower_bound=0).rolling_sum(half)
+    return df.with_columns(_safe_ratio(100 * pos, pos + neg, 50.0).alias("tii"))

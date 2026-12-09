@@ -2969,6 +2969,28 @@ Examples:
     lrsi_parser.add_argument("--gamma", type=float, default=0.5, help="Damping in [0, 1) (default: 0.5)")
     lrsi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- alma subcommand ---
+    alma_parser = subparsers.add_parser(
+        "alma",
+        help="Arnaud Legoux MA: Gaussian-weighted average, price side, slope and cross recency",
+    )
+    alma_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    alma_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    alma_parser.add_argument("--window", type=int, default=9, help="Window length (default: 9)")
+    alma_parser.add_argument("--offset", type=float, default=0.85, help="Gaussian peak in [0, 1] (default: 0.85)")
+    alma_parser.add_argument("--sigma", type=float, default=6.0, help="Gaussian width divisor (default: 6)")
+    alma_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- tii subcommand ---
+    tii_parser = subparsers.add_parser(
+        "tii",
+        help="Trend Intensity Index: 0..100 share of closes above their SMA, 20/80 trend zones",
+    )
+    tii_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    tii_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    tii_parser.add_argument("--period", type=int, default=60, help="SMA period (default: 60)")
+    tii_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- rvi subcommand ---
     rvi_parser = subparsers.add_parser(
         "rvi",
@@ -13683,6 +13705,102 @@ def cmd_laguerre_rsi(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_alma(args: argparse.Namespace) -> int:
+    """Report the Arnaud Legoux Moving Average, which side price is on and since when.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import alma
+
+    if args.window < 1 or not 0 <= args.offset <= 1 or args.sigma <= 0:
+        print("Error: need --window >= 1, 0 <= --offset <= 1 and --sigma > 0")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.window + 1)
+    if df is None:
+        return 1
+
+    out = alma(df, close_col=args.close_col, window=args.window, offset=args.offset,
+               sigma=args.sigma).drop_nulls("alma")
+    close, a = out[args.close_col].to_list(), out["alma"].to_list()
+    diff = [c - x for c, x in zip(close, a)]
+    result = {
+        "n_bars": df.height,
+        "close": close[-1],
+        "alma": a[-1],
+        "distance_pct": 100 * diff[-1] / a[-1],
+        "side": "above" if diff[-1] > 0 else "below" if diff[-1] < 0 else "at",
+        "slope": "rising" if a[-1] > a[-2] else "falling" if a[-1] < a[-2] else "flat",
+        "bars_since_cross": _bars_since_sign_change(diff),
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== ALMA ===\n")
+    print(f"Bars: {df.height}   Window: {args.window}   Offset: {args.offset}   Sigma: {args.sigma}")
+    print(f"Close: {close[-1]:.4f}   ALMA: {a[-1]:.4f} ({result['slope']})   "
+          f"Distance: {result['distance_pct']:+.2f}%")
+    since = result["bars_since_cross"]
+    print(f"Price {result['side'].upper()} ALMA" + (f" for {since} bars" if since is not None else " (no cross yet)"))
+    print()
+    return 0
+
+
+def cmd_tii(args: argparse.Namespace) -> int:
+    """Report the Trend Intensity Index, its trend zone and the latest zone entry.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import trend_intensity_index
+
+    if args.period < 2:
+        print("Error: need --period >= 2")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], args.period + args.period // 2)
+    if df is None:
+        return 1
+
+    vals = trend_intensity_index(df, close_col=args.close_col,
+                                 period=args.period)["tii"].drop_nulls().to_list()
+
+    def zone(v):
+        return "strong_up" if v > 80 else "strong_down" if v < 20 else "neutral"
+
+    zones = [zone(v) for v in vals]
+    run = next((i for i, z in enumerate(reversed(zones)) if z != zones[-1]), len(zones))
+    now = vals[-1]
+    result = {
+        "n_bars": df.height,
+        "tii": now,
+        "zone": zones[-1],
+        "bars_in_zone": run,
+        "change": now - vals[-2] if len(vals) > 1 else None,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Trend Intensity Index ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"TII: {now:.1f}   Zone: {zones[-1].replace('_', ' ').upper()} for {run} bars")
+    print()
+    return 0
+
+
 def cmd_rvi(args: argparse.Namespace) -> int:
     """Report the Dorsey Relative Volatility Index, its zone and 50-line cross.
 
@@ -15633,6 +15751,8 @@ COMMANDS = {
         "safezone": cmd_safezone,
         "vidya": cmd_vidya,
         "ift-rsi": cmd_ift_rsi,
+        "alma": cmd_alma,
+        "tii": cmd_tii,
         "demarker": cmd_demarker,
         "laguerre-rsi": cmd_laguerre_rsi,
         "confluence": cmd_confluence,
