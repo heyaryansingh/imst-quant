@@ -282,6 +282,7 @@ def calculate_all_metrics(
     Returns:
         Dictionary with keys: sharpe, sortino, max_drawdown, var, calmar,
         omega, gain_to_pain, burke, tail_ratio, rachev, upside_potential,
+        ulcer_index, martin, pain,
         total_return, annualized_return, volatility. Ratios with no
         downside (no losses / empty left tail) can be ``inf``.
 
@@ -317,6 +318,9 @@ def calculate_all_metrics(
         "tail_ratio": calculate_tail_ratio(ret_series),
         "rachev": rachev_ratio(ret_series),
         "upside_potential": upside_potential_ratio(ret_series),
+        "ulcer_index": ulcer_index(ret_series),
+        "martin": martin_ratio(ret_series, risk_free_rate, periods_per_year),
+        "pain": pain_ratio(ret_series, risk_free_rate, periods_per_year),
         "total_return": total_return,
         "annualized_return": annualized_return,
         "volatility": volatility,
@@ -626,3 +630,91 @@ def upside_potential_ratio(
     if dd == 0:
         return float("inf") if upside > 0 else 0.0
     return float(upside / dd)
+
+
+def _drawdown_path(r: np.ndarray) -> np.ndarray:
+    """Fractional drawdown (>= 0) from the running equity peak, starting at 1.0."""
+    equity = np.cumprod(1 + r)
+    peak = np.maximum.accumulate(np.maximum(equity, 1.0))
+    return (peak - equity) / peak
+
+
+def ulcer_index(
+    returns: Union[pl.Series, pl.DataFrame],
+    return_col: str = "returns",
+) -> float:
+    """Ulcer Index (Martin): root-mean-square drawdown from the running peak.
+
+    Penalizes both depth and duration of drawdowns, unlike max drawdown.
+
+    Args:
+        returns: Series or DataFrame containing return data.
+        return_col: Column name if returns is a DataFrame.
+
+    Returns:
+        Ulcer index as a fraction (0.05 = 5%); 0.0 when empty or never underwater.
+
+    Example:
+        >>> ulcer_index(pl.Series([0.0, -0.5, 1.0]))  # drawdowns 0, 0.5, 0
+        0.2886751345948129
+    """
+    r = _clean_returns(returns, return_col).to_numpy()
+    if r.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(_drawdown_path(r) ** 2)))
+
+
+def martin_ratio(
+    returns: Union[pl.Series, pl.DataFrame],
+    risk_free_rate: float = 0.0,
+    periods_per_year: int = 252,
+    return_col: str = "returns",
+) -> float:
+    """Martin ratio / Ulcer Performance Index: annualized excess return over the Ulcer Index.
+
+    Args:
+        returns: Series or DataFrame containing return data.
+        risk_free_rate: Per-period risk-free rate.
+        periods_per_year: Number of periods per year for annualization.
+        return_col: Column name if returns is a DataFrame.
+
+    Returns:
+        Martin ratio; ``inf`` with positive excess return and no drawdown,
+        0.0 with no drawdown otherwise.
+    """
+    r = _clean_returns(returns, return_col).to_numpy()
+    if r.size == 0:
+        return 0.0
+    excess = (r.mean() - risk_free_rate) * periods_per_year
+    ui = float(np.sqrt(np.mean(_drawdown_path(r) ** 2)))
+    if ui == 0:
+        return float("inf") if excess > 0 else 0.0
+    return float(excess / ui)
+
+
+def pain_ratio(
+    returns: Union[pl.Series, pl.DataFrame],
+    risk_free_rate: float = 0.0,
+    periods_per_year: int = 252,
+    return_col: str = "returns",
+) -> float:
+    """Pain ratio: annualized excess return over the Pain Index (mean drawdown).
+
+    Args:
+        returns: Series or DataFrame containing return data.
+        risk_free_rate: Per-period risk-free rate.
+        periods_per_year: Number of periods per year for annualization.
+        return_col: Column name if returns is a DataFrame.
+
+    Returns:
+        Pain ratio; ``inf`` with positive excess return and no drawdown,
+        0.0 with no drawdown otherwise.
+    """
+    r = _clean_returns(returns, return_col).to_numpy()
+    if r.size == 0:
+        return 0.0
+    excess = (r.mean() - risk_free_rate) * periods_per_year
+    pain = float(_drawdown_path(r).mean())
+    if pain == 0:
+        return float("inf") if excess > 0 else 0.0
+    return float(excess / pain)
