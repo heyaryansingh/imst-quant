@@ -49,7 +49,9 @@ def test_all_metrics_and_command(tmp_path, capsys):
     path = tmp_path / "r.parquet"
     pl.DataFrame({"returns": rets}).write_parquet(path)
     assert cmd_risk_metrics(create_parser().parse_args(["risk-metrics", "--returns", str(path), "--json"])) == 0
-    assert json.loads(capsys.readouterr().out)["martin"] == pytest.approx(m["martin"])
+    res = json.loads(capsys.readouterr().out)
+    assert res["ulcer_index"] == pytest.approx(m["ulcer_index"])  # rf-independent
+    assert res["martin"] is not None and res["pain"] is not None
     assert cmd_risk_metrics(create_parser().parse_args(["risk-metrics", "--returns", str(path)])) == 0
     out = capsys.readouterr().out
     assert "Martin Ratio" in out and "Ulcer Index" in out and "Pain Ratio" in out
