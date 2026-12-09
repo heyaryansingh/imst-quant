@@ -85,7 +85,11 @@ def calculate_adaptive_threshold(
                 * vol_scaling
                 * base_threshold
             )
+            # Flat volatility (std 0) gives NaN; very low vol can push the
+            # threshold negative, which would pass every signal.
+            .fill_nan(None)
             .fill_null(base_threshold)
+            .clip(lower_bound=0.1 * base_threshold)
             .alias("threshold"),
         ]
     )
@@ -316,7 +320,8 @@ def calculate_signal_decay(
     Args:
         df: DataFrame with signals (must have datetime index or sorted by time).
         signal_col: Name of signal column.
-        half_life: Number of periods for signal to decay to 50% (default: 5).
+        half_life: Periods since the signal last changed value for it to decay
+            to 50% (default: 5).
         min_threshold: Minimum signal value before setting to zero (default: 0.1).
 
     Returns:
@@ -332,11 +337,14 @@ def calculate_signal_decay(
     # Calculate decay factor
     decay_factor = 0.5 ** (1 / half_life)
 
-    # Apply exponential decay using cumulative product
+    # Age = bars since the signal last changed value, so each new signal starts
+    # fresh at full strength instead of decaying by its absolute row number.
+    sig = pl.col(signal_col)
+    run = (sig != sig.shift(1)).fill_null(True).cum_sum()
+    age = pl.int_range(pl.len()).over(run)
     df = df.with_columns(
         [
-            (pl.col(signal_col) * pl.lit(decay_factor).pow(pl.int_range(pl.len())))
-            .alias("signal_decayed"),
+            (sig * pl.lit(decay_factor).pow(age)).alias("signal_decayed"),
         ]
     )
 
