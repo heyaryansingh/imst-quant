@@ -2948,6 +2948,27 @@ Examples:
     iftrsi_parser.add_argument("--smooth", type=int, default=9, help="WMA smoothing (default: 9)")
     iftrsi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- demarker subcommand ---
+    demarker_parser = subparsers.add_parser(
+        "demarker",
+        help="DeMarker: 0..1 exhaustion oscillator with 0.3/0.7 zones and zone-exit signals",
+    )
+    demarker_parser.add_argument("--data", required=True, help="Parquet file with high/low columns")
+    demarker_parser.add_argument("--high-col", default="high", help="High column (default: high)")
+    demarker_parser.add_argument("--low-col", default="low", help="Low column (default: low)")
+    demarker_parser.add_argument("--period", type=int, default=14, help="Averaging window (default: 14)")
+    demarker_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
+    # --- laguerre-rsi subcommand ---
+    lrsi_parser = subparsers.add_parser(
+        "laguerre-rsi",
+        help="Ehlers Laguerre RSI: low-lag 0..1 oscillator with 0.2 buy / 0.8 sell crosses",
+    )
+    lrsi_parser.add_argument("--data", required=True, help="Parquet file with a close column")
+    lrsi_parser.add_argument("--close-col", default="close", help="Close column (default: close)")
+    lrsi_parser.add_argument("--gamma", type=float, default=0.5, help="Damping in [0, 1) (default: 0.5)")
+    lrsi_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- rvi subcommand ---
     rvi_parser = subparsers.add_parser(
         "rvi",
@@ -13563,6 +13584,105 @@ def cmd_ift_rsi(args: argparse.Namespace) -> int:
     return 0
 
 
+def _last_level_cross(vals: list, low: float, high: float):
+    """Latest ("buy", bars_ago) up-cross of ``low`` or ("sell", bars_ago) down-cross of ``high``."""
+    signal, bars = None, None
+    for i in range(1, len(vals)):
+        if vals[i - 1] < low <= vals[i]:
+            signal, bars = "buy", len(vals) - 1 - i
+        elif vals[i - 1] > high >= vals[i]:
+            signal, bars = "sell", len(vals) - 1 - i
+    return signal, bars
+
+
+def cmd_demarker(args: argparse.Namespace) -> int:
+    """Report the DeMarker oscillator, its zone and the latest zone-exit signal.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import demarker
+
+    if args.period < 1:
+        print("Error: need --period >= 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.high_col, args.low_col], args.period + 2)
+    if df is None:
+        return 1
+
+    vals = demarker(df, high_col=args.high_col, low_col=args.low_col,
+                    period=args.period)["demarker"].drop_nulls().to_list()
+    signal, signal_bars = _last_level_cross(vals, 0.3, 0.7)
+    now = vals[-1]
+    result = {
+        "n_bars": df.height,
+        "demarker": now,
+        "zone": "overbought" if now > 0.7 else "oversold" if now < 0.3 else "neutral",
+        "last_signal": signal,
+        "signal_bars_ago": signal_bars,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== DeMarker ===\n")
+    print(f"Bars: {df.height}   Period: {args.period}")
+    print(f"DeMarker: {now:.3f}   Zone: {result['zone'].upper()}")
+    print(f"Last signal: {signal.upper()} {signal_bars} bars ago" if signal else "Last signal: none")
+    print()
+    return 0
+
+
+def cmd_laguerre_rsi(args: argparse.Namespace) -> int:
+    """Report Ehlers' Laguerre RSI, its zone and the latest 0.2/0.8 signal.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 on success, 1 on bad input).
+    """
+    import json as json_module
+
+    from imst_quant.utils.technical_indicators import laguerre_rsi
+
+    if not 0 <= args.gamma < 1:
+        print("Error: need 0 <= --gamma < 1")
+        return 1
+    df = _load_clean_ohlc(args, [args.close_col], 10)
+    if df is None:
+        return 1
+
+    vals = laguerre_rsi(df, close_col=args.close_col, gamma=args.gamma)["laguerre_rsi"].to_list()
+    signal, signal_bars = _last_level_cross(vals, 0.2, 0.8)
+    now = vals[-1]
+    result = {
+        "n_bars": df.height,
+        "laguerre_rsi": now,
+        "zone": "overbought" if now > 0.8 else "oversold" if now < 0.2 else "neutral",
+        "slope": "rising" if now > vals[-2] else "falling" if now < vals[-2] else "flat",
+        "last_signal": signal,
+        "signal_bars_ago": signal_bars,
+    }
+
+    if args.json:
+        print(json_module.dumps(result, indent=2))
+        return 0
+
+    print("\n=== Laguerre RSI ===\n")
+    print(f"Bars: {df.height}   Gamma: {args.gamma}")
+    print(f"Laguerre RSI: {now:.3f} ({result['slope']})   Zone: {result['zone'].upper()}")
+    print(f"Last signal: {signal.upper()} {signal_bars} bars ago" if signal else "Last signal: none")
+    print()
+    return 0
+
+
 def cmd_rvi(args: argparse.Namespace) -> int:
     """Report the Dorsey Relative Volatility Index, its zone and 50-line cross.
 
@@ -15513,6 +15633,8 @@ COMMANDS = {
         "safezone": cmd_safezone,
         "vidya": cmd_vidya,
         "ift-rsi": cmd_ift_rsi,
+        "demarker": cmd_demarker,
+        "laguerre-rsi": cmd_laguerre_rsi,
         "confluence": cmd_confluence,
 }
 

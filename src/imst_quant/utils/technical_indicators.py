@@ -3166,3 +3166,73 @@ def inverse_fisher_rsi(
     r = rsi(df.select(pl.col(close_col)), price_col=close_col, period=period)["rsi"]
     x = pl.DataFrame({"v": 0.1 * (r - 50)}).select(_wma(pl.col("v"), smooth).tanh().alias("v"))["v"]
     return df.with_columns(x.alias("ift_rsi"))
+
+
+def demarker(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    period: int = 14,
+) -> pl.DataFrame:
+    """Tom DeMark's DeMarker oscillator, in [0, 1].
+
+    ``demax = max(high - high_prev, 0)``, ``demin = max(low_prev - low, 0)`` and
+    ``dem = SMA(demax) / (SMA(demax) + SMA(demin))`` over ``period`` bars. Above
+    0.7 is overbought, below 0.3 oversold. A window with no new highs or lows
+    is 0.5 (neutral), not NaN.
+
+    Args:
+        df: DataFrame with high/low columns, oldest first.
+        high_col: High column name.
+        low_col: Low column name.
+        period: Averaging window (>= 1).
+
+    Returns:
+        DataFrame with added ``demarker``; null for the first ``period`` rows.
+    """
+    if period < 1:
+        raise ValueError(f"period must be >= 1, got {period}")
+
+    up = pl.col(high_col).cast(pl.Float64).diff().clip(lower_bound=0).rolling_mean(period)
+    down = (-pl.col(low_col).cast(pl.Float64).diff()).clip(lower_bound=0).rolling_mean(period)
+    return df.with_columns(_safe_ratio(up, up + down, 0.5).alias("demarker"))
+
+
+def laguerre_rsi(
+    df: pl.DataFrame,
+    close_col: str = "close",
+    gamma: float = 0.5,
+) -> pl.DataFrame:
+    """Ehlers' Laguerre RSI, in [0, 1].
+
+    Runs close through a four-stage Laguerre filter (damping ``gamma``) and
+    takes RSI over the three stage-to-stage differences instead of a bar
+    window, giving a fast, low-lag oscillator. Ehlers' rule: buy when it
+    crosses up through 0.2, sell when it crosses down through 0.8. A filter
+    with no spread between stages reads 0.5.
+
+    Args:
+        df: DataFrame with a close column, oldest first.
+        close_col: Close column name.
+        gamma: Damping factor in [0, 1); higher is smoother and slower.
+
+    Returns:
+        DataFrame with added ``laguerre_rsi`` (every stage seeded with the first close).
+    """
+    if not 0 <= gamma < 1:
+        raise ValueError(f"gamma must be in [0, 1), got {gamma}")
+
+    closes = df[close_col].cast(pl.Float64).to_numpy()
+    out = np.full(len(closes), np.nan)
+    if len(closes):
+        l0 = l1 = l2 = l3 = closes[0]
+        for i, c in enumerate(closes):
+            p0, p1, p2 = l0, l1, l2
+            l0 = (1 - gamma) * c + gamma * p0
+            l1 = -gamma * l0 + p0 + gamma * p1
+            l2 = -gamma * l1 + p1 + gamma * p2
+            l3 = -gamma * l2 + p2 + gamma * l3
+            diffs = np.array([l0 - l1, l1 - l2, l2 - l3])
+            cu, cd = diffs.clip(min=0).sum(), (-diffs).clip(min=0).sum()
+            out[i] = cu / (cu + cd) if cu + cd > 0 else 0.5
+    return df.with_columns(pl.Series("laguerre_rsi", out))
