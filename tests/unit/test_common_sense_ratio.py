@@ -51,3 +51,9 @@ def test_risk_metrics_command_reports_common_sense(tmp_path, capsys):
     assert cmd_risk_metrics(create_parser().parse_args(["risk-metrics", "--returns", str(path)])) == 0
     out = capsys.readouterr().out
     assert "Profit Factor" in out and "Common Sense Ratio" in out
+
+
+def test_tail_ratio_without_left_tail_losses_is_unbounded():
+    # All-positive returns: left tail is small gains, not losses.
+    assert calculate_tail_ratio(pl.Series(np.linspace(0.001, 0.02, 100))) == math.inf
+    assert calculate_tail_ratio(pl.Series([0.0] * 10)) == 0.0

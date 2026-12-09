@@ -458,7 +458,8 @@ def calculate_tail_ratio(
         return_col: Column name if returns is a DataFrame.
 
     Returns:
-        Tail ratio. Returns inf if left tail mean is zero.
+        Tail ratio. Returns inf if the left tail holds no losses (mean >= 0)
+        and the right tail is positive.
 
     Example:
         >>> import numpy as np
@@ -477,7 +478,9 @@ def calculate_tail_ratio(
     right_mean = right_tail.mean() if right_tail.len() > 0 else 0.0
     left_mean = left_tail.mean() if left_tail.len() > 0 else 0.0
 
-    if abs(left_mean) < 1e-10:
+    # A left tail with no losses (all-positive returns) has nothing to divide
+    # by; abs() used to turn its small gains into a finite, misleading ratio.
+    if left_mean > -1e-10:
         return float('inf') if right_mean > 0 else 0.0
 
     return float(abs(right_mean / left_mean))
