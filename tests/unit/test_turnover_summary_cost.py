@@ -50,3 +50,15 @@ def test_insufficient_history_reports_no_cost():
 
     assert summary.estimated_annual_cost_bps == 0.0
     assert summary.turnover_trend == "insufficient_data"
+
+
+def test_turnover_summary_uses_returns_history_to_strip_drift():
+    from imst_quant.utils.portfolio_turnover import turnover_summary
+
+    # Weights move 50/50 -> 60/40 purely from prices (A +50%, B 0%): no trading.
+    history = [{"A": 0.5, "B": 0.5}, {"A": 0.6, "B": 0.4}]
+    rets = [{"A": 0.5, "B": 0.0}]
+    assert turnover_summary(history).avg_monthly_turnover == pytest.approx(0.1)
+    assert turnover_summary(history, returns_history=rets).avg_monthly_turnover == pytest.approx(0.0)
+    with pytest.raises(ValueError):
+        turnover_summary(history + [{"A": 0.5, "B": 0.5}], returns_history=rets)

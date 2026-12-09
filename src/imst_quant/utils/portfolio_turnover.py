@@ -106,6 +106,14 @@ def calculate_turnover(
     return total_change
 
 
+def _drift_weights(weights: Dict[str, float], returns: Dict[str, float]) -> Dict[str, float]:
+    """Weights after one period of price moves with no trading."""
+    port_ret = sum(w * returns.get(a, 0.0) for a, w in weights.items())
+    if 1 + port_ret == 0:
+        return dict(weights)
+    return {a: w * (1 + returns.get(a, 0.0)) / (1 + port_ret) for a, w in weights.items()}
+
+
 def turnover_decomposition(
     weights_before: Dict[str, float],
     weights_after: Dict[str, float],
@@ -132,19 +140,7 @@ def turnover_decomposition(
     """
     all_assets = set(weights_before.keys()) | set(weights_after.keys())
 
-    # Compute drifted weights if returns available
-    if returns is not None:
-        portfolio_return = sum(
-            weights_before.get(a, 0.0) * returns.get(a, 0.0)
-            for a in all_assets
-        )
-        drifted = {}
-        for a in all_assets:
-            w = weights_before.get(a, 0.0)
-            r = returns.get(a, 0.0)
-            drifted[a] = w * (1 + r) / (1 + portfolio_return) if (1 + portfolio_return) != 0 else w
-    else:
-        drifted = dict(weights_before)
+    drifted = _drift_weights(weights_before, returns) if returns is not None else dict(weights_before)
 
     # Total turnover
     total = calculate_turnover(weights_before, weights_after, one_way=True)
@@ -324,7 +320,11 @@ def turnover_summary(
 
     Args:
         weight_history: List of weight dicts in chronological order.
-        returns_history: Optional list of return dicts (aligned with weight changes).
+        returns_history: Optional list of per-period asset return dicts;
+            ``returns_history[i]`` is the return earned between snapshots i
+            and i+1. When given, turnover is measured from the drifted weights
+            (what was actually traded) rather than the stale prior snapshot,
+            so price drift is not counted as trading.
         annual_budget_pct: Optional annual turnover budget (e.g., 200%).
         months_elapsed: Months elapsed in budget period.
 
@@ -354,8 +354,14 @@ def turnover_summary(
     period_turnovers = []
     asset_turnovers: Dict[str, float] = {}
 
+    if returns_history is not None and len(returns_history) < len(weight_history) - 1:
+        raise ValueError(
+            f"returns_history needs {len(weight_history) - 1} periods, got {len(returns_history)}"
+        )
     for i in range(1, len(weight_history)):
         w_before = weight_history[i - 1]
+        if returns_history is not None:
+            w_before = _drift_weights(w_before, returns_history[i - 1])
         w_after = weight_history[i]
         t = calculate_turnover(w_before, w_after, one_way=True)
         period_turnovers.append(t)
