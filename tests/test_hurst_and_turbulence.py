@@ -240,3 +240,14 @@ class TestRollingAbsorptionRatio:
     def test_too_short_raises(self, rng):
         with pytest.raises(ValueError):
             rolling_absorption_ratio(rng.normal(0, 0.01, size=(30, 3)), window=60)
+
+
+def test_corrected_rs_unbiased_on_white_noise():
+    """Raw R/S averages ~0.57 on iid noise; Anis-Lloyd correction pulls it to ~0.5."""
+    from imst_quant.utils.hurst_exponent import rescaled_range_hurst
+
+    fits = [rescaled_range_hurst(np.random.default_rng(s).standard_normal(500)) for s in range(20)]
+    raw = np.mean([f["hurst"] for f in fits])
+    corrected = np.mean([f["hurst_corrected"] for f in fits])
+    assert raw > 0.54
+    assert abs(corrected - 0.5) < 0.03

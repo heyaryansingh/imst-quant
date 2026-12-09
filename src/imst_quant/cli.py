@@ -7090,6 +7090,7 @@ def cmd_hurst(args: argparse.Namespace) -> int:
             print("\n=== Hurst Exponent Analysis ===\n")
             print(f"Observations:        {result['n_observations']:>10}")
             print(f"Hurst (R/S):         {result['hurst_rs']:>10.4f}  (fit R2 {result['hurst_rs_r_squared']:.3f})")
+            print(f"Hurst (R/S, A-L):    {result['hurst_rs_corrected']:>10.4f}  (small-sample bias removed)")
             print(f"Hurst (agg var):     {result['hurst_aggvar']:>10.4f}")
             print(f"Regime:              {result['regime']:>15}")
             print("\nVariance ratio tests:")

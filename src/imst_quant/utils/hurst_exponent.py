@@ -11,6 +11,7 @@ below 1 suggests mean reversion, above 1 suggests momentum.
 """
 
 import numpy as np
+from math import lgamma
 from typing import Any, Dict, Sequence, Union
 
 ArrayLike = Union[Sequence[float], np.ndarray]
@@ -22,6 +23,22 @@ def _validate_returns(returns: ArrayLike, min_obs: int) -> np.ndarray:
     if arr.size < min_obs:
         raise ValueError(f"Need at least {min_obs} finite observations, got {arr.size}")
     return arr
+
+
+def _expected_rs(n: int) -> float:
+    """Anis-Lloyd (1976) expected R/S of n iid observations, Peters (1994) form.
+
+    Raw R/S is biased upward on short windows, so white noise scores H ~0.57
+    instead of 0.5. Subtracting this expectation removes that bias.
+    """
+    i = np.arange(1, n)
+    tail = float(np.sum(np.sqrt((n - i) / i)))
+    if n <= 340:
+        gamma_ratio = np.exp(lgamma((n - 1) / 2) - lgamma(n / 2)) / np.sqrt(np.pi)
+    else:
+        # Gamma ratio overflows-in-spirit here; use its asymptotic form.
+        gamma_ratio = 1.0 / np.sqrt(n * np.pi / 2)
+    return float((n - 0.5) / n * gamma_ratio * tail)
 
 
 def rescaled_range_hurst(
@@ -41,8 +58,10 @@ def rescaled_range_hurst(
         max_window: Largest window size (default: len(returns) // 2).
 
     Returns:
-        Dict with hurst, intercept, r_squared, window_sizes, and
-        rs_values (mean R/S per window size).
+        Dict with hurst (raw slope), hurst_corrected (Anis-Lloyd-Peters
+        small-sample corrected: 0.5 + slope of log(R/S) - log(E[R/S])),
+        intercept, r_squared, window_sizes, and rs_values (mean R/S per
+        window size).
 
     Raises:
         ValueError: If fewer than 4 * min_window observations.
@@ -88,8 +107,11 @@ def rescaled_range_hurst(
     ss_tot = float(np.sum((np.array(log_rs) - np.mean(log_rs)) ** 2))
     r_squared = 1.0 - float(np.sum(resid**2)) / ss_tot if ss_tot > 0 else 0.0
 
+    expected = np.log([_expected_rs(int(size)) for size in used_sizes])
+    corrected_slope = np.polyfit(log_sizes, np.array(log_rs) - expected, 1)[0]
     return {
         "hurst": float(slope),
+        "hurst_corrected": float(0.5 + corrected_slope),
         "intercept": float(intercept),
         "r_squared": r_squared,
         "window_sizes": used_sizes,
@@ -252,8 +274,9 @@ def analyze_hurst(
         variance_ratio_lags: Lags for the variance ratio tests.
 
     Returns:
-        Dict with n_observations, hurst_rs, hurst_aggvar, regime
-        (classification from the R/S estimate), and variance_ratios
+        Dict with n_observations, hurst_rs, hurst_rs_corrected, hurst_aggvar,
+        regime (classification from the bias-corrected R/S estimate, since
+        raw R/S calls most white noise "trending"), and variance_ratios
         (list of variance_ratio_test results, skipping lags the series
         is too short for).
     """
@@ -271,7 +294,8 @@ def analyze_hurst(
         "n_observations": int(arr.size),
         "hurst_rs": rs["hurst"],
         "hurst_rs_r_squared": rs["r_squared"],
+        "hurst_rs_corrected": rs["hurst_corrected"],
         "hurst_aggvar": aggvar["hurst"],
-        "regime": classify_regime(rs["hurst"]),
+        "regime": classify_regime(rs["hurst_corrected"]),
         "variance_ratios": vr_results,
     }
