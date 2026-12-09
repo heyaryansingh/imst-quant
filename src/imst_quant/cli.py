@@ -7884,7 +7884,7 @@ def cmd_kelly(args: argparse.Namespace) -> int:
     import polars as pl
 
     from imst_quant.config.settings import Settings
-    from imst_quant.utils.kelly_criterion import calculate_kelly_metrics
+    from imst_quant.utils.kelly_criterion import calculate_kelly_metrics, continuous_kelly
 
     settings = Settings()
 
@@ -7934,6 +7934,7 @@ def cmd_kelly(args: argparse.Namespace) -> int:
             "fraction": args.fraction,
             "recommended_size": recommended,
             **metrics,
+            "continuous_kelly": continuous_kelly(df[args.return_col]),
         }
         if args.capital is not None:
             payload["recommended_notional"] = recommended * args.capital
@@ -7947,6 +7948,7 @@ def cmd_kelly(args: argparse.Namespace) -> int:
             print(f"Win/Loss Ratio:      {metrics['win_loss_ratio']:>10.3f}")
             print(f"Full Kelly:          {metrics['full_kelly']:>10.2%}")
             print(f"Optimal F:           {metrics['optimal_f']:>10.2%}")
+            print(f"Continuous (mu/s2):  {payload['continuous_kelly']:>10.2f}x  (growth-optimal leverage)")
             print()
             for frac in fractions:
                 marker = " <- recommended" if frac == round(args.fraction, 4) else ""

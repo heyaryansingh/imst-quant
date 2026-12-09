@@ -413,3 +413,35 @@ def calculate_kelly_metrics(
     metrics["optimal_f"] = optimal_f(pnl)
 
     return metrics
+
+
+def continuous_kelly(
+    returns: Union[pl.Series, List[float], np.ndarray],
+    risk_free_rate: float = 0.0,
+) -> float:
+    """Merton/continuous Kelly leverage for a return series: (mean - rf) / variance.
+
+    The win-rate formulas treat each period as a binary bet; for a return
+    stream the growth-optimal leverage is mu / sigma^2 (scale-free across
+    periods, since annualizing multiplies both by the same factor). Can be
+    above 1 (lever up) or negative (short); callers should cap it.
+
+    Args:
+        returns: Per-period simple returns.
+        risk_free_rate: Per-period risk-free rate.
+
+    Returns:
+        Full-Kelly leverage; 0.0 with fewer than 2 finite returns or zero variance.
+
+    Example:
+        >>> round(continuous_kelly([0.02, 0.0, 0.02, 0.0]), 2)  # mu=1%, var=1.33e-4
+        75.0
+    """
+    r = np.asarray(returns.to_numpy() if isinstance(returns, pl.Series) else returns, dtype=float)
+    r = r[np.isfinite(r)]
+    if r.size < 2:
+        return 0.0
+    var = float(r.var(ddof=1))
+    if var == 0:
+        return 0.0
+    return float((r.mean() - risk_free_rate) / var)

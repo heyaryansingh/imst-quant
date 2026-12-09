@@ -130,3 +130,15 @@ def test_kelly_command_ignores_nan_returns(tmp_path, capsys):
     assert payload["n_periods"] == len(WINNERS_AND_LOSERS)
     assert payload["full_kelly"] == pytest.approx(expected["full_kelly"])
     assert payload["optimal_f"] == pytest.approx(expected["optimal_f"])
+
+
+def test_continuous_kelly_is_mean_over_variance():
+    import numpy as np
+
+    from imst_quant.utils.kelly_criterion import continuous_kelly
+
+    r = np.random.default_rng(0).normal(0.001, 0.01, 1000)
+    assert continuous_kelly(r) == pytest.approx(r.mean() / r.var(ddof=1))
+    assert continuous_kelly(r, risk_free_rate=r.mean()) == pytest.approx(0.0, abs=1e-9)
+    assert continuous_kelly([0.01, 0.01]) == 0.0
+    assert continuous_kelly([0.01, float("nan")]) == 0.0
