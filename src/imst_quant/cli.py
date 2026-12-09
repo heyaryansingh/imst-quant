@@ -6286,6 +6286,7 @@ def cmd_risk_metrics(args: argparse.Namespace) -> int:
             print(f"Burke Ratio:         {metrics['burke']:>10.3f}")
             print(f"Martin Ratio (UPI):  {metrics['martin']:>10.3f}")
             print(f"Pain Ratio:          {metrics['pain']:>10.3f}")
+            print(f"Sterling (3 worst):  {metrics['sterling']:>10.3f}")
             print()
             print(f"Omega Ratio:         {metrics['omega']:>10.3f}")
             print(f"Gain to Pain:        {metrics['gain_to_pain']:>10.3f}")
@@ -6295,6 +6296,7 @@ def cmd_risk_metrics(args: argparse.Namespace) -> int:
             print()
             print(f"Max Drawdown:        {metrics['max_drawdown']:>10.2%}")
             print(f"Ulcer Index:         {metrics['ulcer_index']:>10.2%}")
+            print(f"Longest Underwater:  {int(metrics['max_dd_duration']):>10d} bars")
             print(f"VaR ({args.var_confidence:.0%}):        {metrics['var']:>10.2%}")
             print()
 

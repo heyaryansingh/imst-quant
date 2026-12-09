@@ -282,7 +282,7 @@ def calculate_all_metrics(
     Returns:
         Dictionary with keys: sharpe, sortino, max_drawdown, var, calmar,
         omega, gain_to_pain, burke, tail_ratio, rachev, upside_potential,
-        ulcer_index, martin, pain,
+        ulcer_index, martin, pain, sterling, max_dd_duration (bars),
         total_return, annualized_return, volatility. Ratios with no
         downside (no losses / empty left tail) can be ``inf``.
 
@@ -321,6 +321,8 @@ def calculate_all_metrics(
         "ulcer_index": ulcer_index(ret_series),
         "martin": martin_ratio(ret_series, risk_free_rate, periods_per_year),
         "pain": pain_ratio(ret_series, risk_free_rate, periods_per_year),
+        "sterling": sterling_ratio(ret_series, risk_free_rate, periods_per_year),
+        "max_dd_duration": float(max_drawdown_duration(ret_series)),
         "total_return": total_return,
         "annualized_return": annualized_return,
         "volatility": volatility,
@@ -718,3 +720,62 @@ def pain_ratio(
     if pain == 0:
         return float("inf") if excess > 0 else 0.0
     return float(excess / pain)
+
+
+def _drawdown_episodes(dd: np.ndarray) -> np.ndarray:
+    """Max depth of each contiguous underwater run in a drawdown path."""
+    depths, cur = [], 0.0
+    for d in dd:
+        if d > 0:
+            cur = max(cur, d)
+        elif cur > 0:
+            depths.append(cur)
+            cur = 0.0
+    if cur > 0:
+        depths.append(cur)
+    return np.array(depths)
+
+
+def sterling_ratio(
+    returns: Union[pl.Series, pl.DataFrame],
+    risk_free_rate: float = 0.0,
+    periods_per_year: int = 252,
+    n_worst: int = 3,
+    return_col: str = "returns",
+) -> float:
+    """Sterling ratio: annualized excess return over the mean of the N worst drawdowns.
+
+    Less sensitive than Calmar to a single outlier drawdown because it averages
+    the depths of the ``n_worst`` deepest distinct drawdown episodes (fewer if
+    the series has fewer episodes).
+
+    Returns:
+        Sterling ratio; ``inf`` with positive excess return and no drawdown,
+        0.0 with no drawdown otherwise.
+    """
+    if n_worst < 1:
+        raise ValueError("n_worst must be >= 1")
+    r = _clean_returns(returns, return_col).to_numpy()
+    if r.size == 0:
+        return 0.0
+    excess = (r.mean() - risk_free_rate) * periods_per_year
+    depths = np.sort(_drawdown_episodes(_drawdown_path(r)))[::-1][:n_worst]
+    if depths.size == 0:
+        return float("inf") if excess > 0 else 0.0
+    return float(excess / depths.mean())
+
+
+def max_drawdown_duration(
+    returns: Union[pl.Series, pl.DataFrame],
+    return_col: str = "returns",
+) -> int:
+    """Longest run of consecutive periods spent below the prior equity peak.
+
+    An unrecovered drawdown at the end of the series counts up to the last bar.
+    """
+    r = _clean_returns(returns, return_col).to_numpy()
+    longest = cur = 0
+    for d in _drawdown_path(r) if r.size else []:
+        cur = cur + 1 if d > 0 else 0
+        longest = max(longest, cur)
+    return longest
