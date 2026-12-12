@@ -469,6 +469,10 @@ def calculate_tail_ratio(
         >>> print(f"Tail Ratio: {tail:.4f}")
     """
     ret_series = _clean_returns(returns, return_col)
+    if ret_series.len() == 0:
+        # quantile() of an empty series is None, which crashed the comparisons
+        # below (and with them common_sense_ratio / calculate_all_metrics).
+        return 0.0
 
     lower_threshold = ret_series.quantile(lower_percentile / 100.0, interpolation="linear")
     upper_threshold = ret_series.quantile(upper_percentile / 100.0, interpolation="linear")

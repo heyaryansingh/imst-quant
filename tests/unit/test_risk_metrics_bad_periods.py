@@ -28,3 +28,16 @@ def test_matches_clean_series(fn):
 def test_dataframe_input_cleaned_too():
     df = pl.DataFrame({"returns": pl.Series(DIRTY, dtype=pl.Float64)})
     assert rm.calculate_omega_ratio(df) == pytest.approx(rm.calculate_omega_ratio(pl.Series(CLEAN)))
+
+
+def test_all_nan_returns_give_finite_metrics_not_crash():
+    import math
+
+    import polars as pl
+
+    from imst_quant.utils.risk_metrics import calculate_all_metrics, calculate_tail_ratio, common_sense_ratio
+
+    empty = pl.Series([float("nan")] * 5)
+    assert calculate_tail_ratio(empty) == 0.0
+    assert common_sense_ratio(empty) == 0.0
+    assert all(math.isfinite(v) for v in calculate_all_metrics(empty).values())
