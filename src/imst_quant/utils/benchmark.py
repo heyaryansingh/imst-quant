@@ -213,8 +213,12 @@ class BenchmarkAnalyzer:
         else:
             down_capture = 100.0
 
-        # Capture ratio (higher is better: more upside, less downside)
-        capture_ratio = up_capture / down_capture if down_capture != 0 else float('inf')
+        # Capture ratio (higher is better: more upside, less downside). Only
+        # defined for positive down capture: dividing by 0 gave inf (invalid
+        # JSON) and a negative down capture (strategy gains in down markets,
+        # the best case) flipped the sign and ranked it below every long-only
+        # fund. Report NaN there and let callers read down_capture directly.
+        capture_ratio = up_capture / down_capture if down_capture > 0 else float('nan')
 
         return float(up_capture), float(down_capture), float(capture_ratio)
 

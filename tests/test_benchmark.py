@@ -111,3 +111,14 @@ def test_compare_to_benchmark_returns_expected_keys():
                 "excess_return", "correlation", "r_squared",
                 "up_capture", "down_capture", "capture_ratio"):
         assert key in result
+
+
+def test_capture_ratio_nan_when_no_downside_capture():
+    import math
+
+    b = np.array([0.01, -0.01, 0.02, -0.02, 0.01])
+    flat_in_down = np.where(b > 0, b, 0.0)
+    gains_in_down = np.where(b > 0, b, 0.005)
+    for s in (flat_in_down, gains_in_down):
+        up, down, ratio = BenchmarkAnalyzer(s, b).capture_ratios()
+        assert down <= 0 and math.isnan(ratio)

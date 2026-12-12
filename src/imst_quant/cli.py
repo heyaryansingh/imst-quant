@@ -4414,6 +4414,8 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
         risk_free_rate=args.risk_free_rate,
     )
 
+    import math
+
     metrics = analyzer.calculate_all_metrics()
 
     if args.json:
@@ -4425,7 +4427,7 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
             "information_ratio": float(metrics.information_ratio),
             "up_capture": float(metrics.up_capture),
             "down_capture": float(metrics.down_capture),
-            "capture_ratio": float(metrics.capture_ratio),
+            "capture_ratio": float(metrics.capture_ratio) if math.isfinite(metrics.capture_ratio) else None,
             "excess_return": float(metrics.excess_return),
             "correlation": float(metrics.correlation),
         }
@@ -4441,9 +4443,11 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
         print(f"Tracking Error:     {metrics.tracking_error:.2%}")
         print(f"Information Ratio:  {metrics.information_ratio:.2f}")
         print()
-        print(f"Up Capture:         {metrics.up_capture:.1%}")
-        print(f"Down Capture:       {metrics.down_capture:.1%}")
-        print(f"Capture Ratio:      {metrics.capture_ratio:.2f}")
+        # capture values are already percentages (100 = matches benchmark)
+        print(f"Up Capture:         {metrics.up_capture:.1f}%")
+        print(f"Down Capture:       {metrics.down_capture:.1f}%")
+        cr = metrics.capture_ratio
+        print(f"Capture Ratio:      {cr:.2f}" if math.isfinite(cr) else "Capture Ratio:      n/a (no downside capture)")
         print()
         print(f"Excess Return:      {metrics.excess_return:.2%}")
         print(f"Correlation:        {metrics.correlation:.2f}")
