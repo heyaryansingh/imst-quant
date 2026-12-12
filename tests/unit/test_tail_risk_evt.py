@@ -28,3 +28,15 @@ def test_tail_dependency_is_conditional_probability():
     assert 0.03 < lower < 0.07 and 0.03 < upper < 0.07
     lower, upper = tail_dependency(pl.Series(a), pl.Series(a), quantile=0.95)
     assert lower == 1.0 and upper == 1.0
+
+
+def test_tail_metrics_ignore_nan_and_null_periods():
+    import polars as pl
+    import pytest
+
+    from imst_quant.utils.tail_risk import conditional_var, omega_ratio, tail_ratio
+
+    clean = pl.Series([0.01, -0.02, 0.03] * 10)
+    dirty = pl.Series([0.01, float("nan"), -0.02, 0.03, None] * 10)
+    for fn in (omega_ratio, tail_ratio, conditional_var):
+        assert fn(dirty) == pytest.approx(fn(clean))

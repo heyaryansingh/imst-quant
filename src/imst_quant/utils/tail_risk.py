@@ -26,6 +26,8 @@ import numpy as np
 import polars as pl
 from scipy import stats
 
+from imst_quant.utils.risk_metrics import _clean_returns
+
 
 def conditional_var(
     returns: Union[pl.Series, pl.DataFrame],
@@ -50,10 +52,7 @@ def conditional_var(
         >>> cvar = conditional_var(returns, confidence_level=0.95)
         >>> print(f"95% CVaR: {cvar:.2%}")
     """
-    if isinstance(returns, pl.DataFrame):
-        ret_series = returns[return_col]
-    else:
-        ret_series = returns
+    ret_series = _clean_returns(returns, return_col)
 
     # Calculate VaR threshold
     alpha = 1 - confidence_level
@@ -92,10 +91,7 @@ def tail_ratio(
         >>> tr = tail_ratio(returns, percentile=0.95)
         >>> print(f"Tail Ratio: {tr:.2f}")
     """
-    if isinstance(returns, pl.DataFrame):
-        ret_series = returns[return_col]
-    else:
-        ret_series = returns
+    ret_series = _clean_returns(returns, return_col)
 
     # Right tail (gains)
     right_threshold = ret_series.quantile(percentile, interpolation="linear")
@@ -137,10 +133,7 @@ def omega_ratio(
         >>> omega = omega_ratio(returns, threshold=0.0)
         >>> print(f"Omega Ratio: {omega:.2f}")
     """
-    if isinstance(returns, pl.DataFrame):
-        ret_series = returns[return_col]
-    else:
-        ret_series = returns
+    ret_series = _clean_returns(returns, return_col)
 
     gains = ret_series.filter(ret_series > threshold) - threshold
     losses = threshold - ret_series.filter(ret_series < threshold)
@@ -180,10 +173,7 @@ def extreme_value_at_risk(
         >>> evt_var = extreme_value_at_risk(returns, confidence_level=0.99)
         >>> print(f"99% EVT VaR: {evt_var:.2%}")
     """
-    if isinstance(returns, pl.DataFrame):
-        ret_series = returns[return_col]
-    else:
-        ret_series = returns
+    ret_series = _clean_returns(returns, return_col)
 
     # Convert to numpy for scipy; NaN/inf would poison block extremes and the fit
     ret_np = ret_series.to_numpy().astype(float)
@@ -296,10 +286,7 @@ def stress_test_scenarios(
         >>> losses = stress_test_scenarios(returns, scenarios=scenarios)
         >>> print(losses)
     """
-    if isinstance(returns, pl.DataFrame):
-        ret_series = returns[return_col]
-    else:
-        ret_series = returns
+    ret_series = _clean_returns(returns, return_col)
 
     if scenarios is None:
         # Default historical stress scenarios
@@ -352,10 +339,7 @@ def calculate_all_tail_metrics(
         >>> for name, value in metrics.items():
         ...     print(f"{name}: {value:.4f}")
     """
-    if isinstance(returns, pl.DataFrame):
-        ret_series = returns[return_col]
-    else:
-        ret_series = returns
+    ret_series = _clean_returns(returns, return_col)
 
     return {
         "cvar": conditional_var(ret_series, confidence_level),
