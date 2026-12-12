@@ -122,3 +122,15 @@ def test_capture_ratio_nan_when_no_downside_capture():
     for s in (flat_in_down, gains_in_down):
         up, down, ratio = BenchmarkAnalyzer(s, b).capture_ratios()
         assert down <= 0 and math.isnan(ratio)
+
+
+def test_batting_average_splits_by_market_direction():
+    import math
+
+    b = np.array([0.01, -0.01, 0.02, -0.02, 0.0])
+    s = np.array([0.02, -0.005, 0.01, -0.01, 0.0])  # beats in down mkts, 1/2 in up
+    overall, up, down = BenchmarkAnalyzer(s, b).batting_average()
+    assert overall == pytest.approx(3 / 5)  # tie on flat day is a miss
+    assert up == pytest.approx(0.5) and down == pytest.approx(1.0)
+    m = BenchmarkAnalyzer(np.array([0.01, 0.02]), np.array([0.005, 0.01])).calculate_all_metrics()
+    assert m.batting_average == 1.0 and math.isnan(m.down_batting_average)

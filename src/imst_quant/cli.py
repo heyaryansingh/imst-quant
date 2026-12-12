@@ -4431,6 +4431,9 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
             "excess_return": float(metrics.excess_return),
             "correlation": float(metrics.correlation),
         }
+        for key in ("batting_average", "up_batting_average", "down_batting_average"):
+            v = float(getattr(metrics, key))
+            output[key] = v if math.isfinite(v) else None
         print(json_module.dumps(output, indent=2))
     else:
         print(f"\n=== Benchmark Comparison ===\n")
@@ -4448,6 +4451,11 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
         print(f"Down Capture:       {metrics.down_capture:.1f}%")
         cr = metrics.capture_ratio
         print(f"Capture Ratio:      {cr:.2f}" if math.isfinite(cr) else "Capture Ratio:      n/a (no downside capture)")
+        fmt = lambda v: f"{v:.1%}" if math.isfinite(v) else "n/a"  # noqa: E731
+        print(
+            f"Batting Average:    {fmt(metrics.batting_average)} "
+            f"(up mkts {fmt(metrics.up_batting_average)}, down mkts {fmt(metrics.down_batting_average)})"
+        )
         print()
         print(f"Excess Return:      {metrics.excess_return:.2%}")
         print(f"Correlation:        {metrics.correlation:.2f}")

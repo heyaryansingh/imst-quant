@@ -41,6 +41,9 @@ class BenchmarkMetrics:
         capture_ratio: Up capture / down capture (higher is better).
         excess_return: Total strategy return minus benchmark return.
         correlation: Correlation between strategy and benchmark.
+        batting_average: Fraction of periods the strategy beat the benchmark.
+        up_batting_average: Batting average over benchmark-up periods.
+        down_batting_average: Batting average over benchmark-down periods.
     """
 
     alpha: float
@@ -53,6 +56,9 @@ class BenchmarkMetrics:
     capture_ratio: float
     excess_return: float
     correlation: float
+    batting_average: float = float("nan")
+    up_batting_average: float = float("nan")
+    down_batting_average: float = float("nan")
 
 
 class BenchmarkAnalyzer:
@@ -222,6 +228,27 @@ class BenchmarkAnalyzer:
 
         return float(up_capture), float(down_capture), float(capture_ratio)
 
+    def batting_average(self) -> Tuple[float, float, float]:
+        """Share of periods the strategy outperformed the benchmark.
+
+        Splits by benchmark direction: a defensive manager typically bats low
+        in up markets and high in down markets. Ties count as misses. NaN when
+        a bucket has no periods.
+
+        Returns:
+            Tuple of (overall, up_market, down_market) batting averages in [0, 1].
+        """
+        beat = self.strategy_returns > self.benchmark_returns
+
+        def rate(mask: np.ndarray) -> float:
+            return float(beat[mask].mean()) if mask.any() else float("nan")
+
+        return (
+            rate(np.ones_like(beat, dtype=bool)),
+            rate(self.benchmark_returns > 0),
+            rate(self.benchmark_returns < 0),
+        )
+
     def excess_return(self) -> float:
         """Calculate total excess return over benchmark.
 
@@ -243,6 +270,7 @@ class BenchmarkAnalyzer:
             >>> print(f"IR: {metrics.information_ratio:.2f}")
         """
         up_cap, down_cap, cap_ratio = self.capture_ratios()
+        bat, up_bat, down_bat = self.batting_average()
 
         return BenchmarkMetrics(
             alpha=self.alpha,
@@ -255,6 +283,9 @@ class BenchmarkAnalyzer:
             capture_ratio=cap_ratio,
             excess_return=self.excess_return(),
             correlation=self.correlation,
+            batting_average=bat,
+            up_batting_average=up_bat,
+            down_batting_average=down_bat,
         )
 
     def rolling_alpha_beta(
@@ -401,4 +432,7 @@ def compare_to_benchmark(
         "up_capture": metrics.up_capture,
         "down_capture": metrics.down_capture,
         "capture_ratio": metrics.capture_ratio,
+        "batting_average": metrics.batting_average,
+        "up_batting_average": metrics.up_batting_average,
+        "down_batting_average": metrics.down_batting_average,
     }
