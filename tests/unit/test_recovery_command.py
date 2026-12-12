@@ -58,3 +58,17 @@ def test_recovery_ignores_nan_returns(tmp_path, capsys):
     payload = json.loads(out)
     assert payload["n_observations"] == len(RETURNS)
     assert [r["trough_idx"] for r in payload["recoveries"]] == [1, 5]
+
+
+def test_recovery_outlook_when_underwater(tmp_path, capsys):
+    code, out = _run(tmp_path, capsys, RETURNS, "--json")
+    assert code == 0
+    outlook = json.loads(out)["recovery_outlook"]
+    assert outlook["current_drawdown"] > 0.15
+    assert 0 <= outlook["prob_recover_30"] <= outlook["prob_recover_90"] <= outlook["prob_recover_252"] <= 1
+
+
+def test_no_outlook_at_new_high(tmp_path, capsys):
+    code, out = _run(tmp_path, capsys, [0.01, -0.02, 0.03, 0.01], "--json")
+    assert code == 0
+    assert json.loads(out)["recovery_outlook"] is None

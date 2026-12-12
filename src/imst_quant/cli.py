@@ -15102,6 +15102,7 @@ def cmd_recovery(args: argparse.Namespace) -> int:
 
     import polars as pl
 
+    from imst_quant.utils.drawdown_recovery import estimate_recovery_time
     from imst_quant.utils.recovery_speed import (
         analyze_recovery_velocity,
         calculate_recovery_rate,
@@ -15136,12 +15137,30 @@ def cmd_recovery(args: argparse.Namespace) -> int:
     velocity = analyze_recovery_velocity(returns)
     score = recovery_efficiency_score(returns)
 
+    # Still underwater? Bootstrap how long the current drawdown takes to close.
+    equity = (1.0 + returns).cum_prod()
+    current_dd = float(1.0 - equity[-1] / equity.max())
+    outlook = None
+    if current_dd >= 0.01:
+        est = estimate_recovery_time(
+            returns, current_dd, method="monte_carlo", n_simulations=2000, seed=0
+        )
+        outlook = {
+            "current_drawdown": current_dd,
+            "expected_bars": est["expected_days"],
+            "ci_90": list(est["confidence_interval_90"]),
+            "prob_recover_30": est["prob_recover_30d"],
+            "prob_recover_90": est["prob_recover_90d"],
+            "prob_recover_252": est["prob_recover_252d"],
+        }
+
     if args.json:
         payload = {
             "n_observations": returns.len(),
             "efficiency_score": score,
             "patterns": patterns,
             "velocity": velocity,
+            "recovery_outlook": outlook,
             "recoveries": [
                 {
                     "start_idx": m.period.start_idx,
@@ -15181,6 +15200,12 @@ def cmd_recovery(args: argparse.Namespace) -> int:
     print(f"Efficiency score:  {score:.3f}")
     if patterns["Incomplete"]:
         print("Still underwater: the latest drawdown has not recovered.")
+    if outlook:
+        print(
+            f"Recovery outlook:  {outlook['current_drawdown']:.2%} down; bootstrap "
+            f"P(back to peak) {outlook['prob_recover_30']:.0%} in 30 bars, "
+            f"{outlook['prob_recover_90']:.0%} in 90, {outlook['prob_recover_252']:.0%} in 252"
+        )
     return 0
 
 

@@ -444,25 +444,24 @@ def _estimate_recovery_monte_carlo(
     and tracks how long it takes to recover from the current drawdown.
     """
     max_horizon = periods_per_year * 5  # Max 5 years to recover
-    recovery_times = []
-
-    # Current wealth is (1 - drawdown) relative to peak
-    current_value = 1.0 - current_drawdown
-    target_value = 1.0  # Need to get back to peak
-
-    for _ in range(n_simulations):
-        value = current_value
-        for t in range(1, max_horizon + 1):
-            # Sample a random return from history
-            sampled_return = rng.choice(returns)
-            value = value * (1 + sampled_return)
-
-            if value >= target_value:
-                recovery_times.append(t)
-                break
-        else:
-            # Did not recover within max horizon
-            recovery_times.append(max_horizon)
+    returns = np.asarray(returns, dtype=float)
+    returns = returns[np.isfinite(returns)]
+    if returns.size == 0 or current_drawdown >= 1.0:
+        recovery_times = np.full(n_simulations, max_horizon)
+    else:
+        # Wealth must grow by 1 / (1 - drawdown) to get back to the peak.
+        target_growth = 1.0 / (1.0 - current_drawdown)
+        # Vectorized in batches: the old per-step rng.choice loop took minutes
+        # at the default 10k paths x 5y horizon.
+        # ponytail: batch of 1000 paths x horizon floats (~10 MB at daily 5y).
+        recovery_times = []
+        for start in range(0, n_simulations, 1000):
+            batch = min(1000, n_simulations - start)
+            paths = np.cumprod(1.0 + rng.choice(returns, size=(batch, max_horizon)), axis=1)
+            hit = paths >= target_growth
+            first = hit.argmax(axis=1) + 1
+            recovery_times.append(np.where(hit.any(axis=1), first, max_horizon))
+        recovery_times = np.concatenate(recovery_times)
 
     recovery_times = np.array(recovery_times)
 
