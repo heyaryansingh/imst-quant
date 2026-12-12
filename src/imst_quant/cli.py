@@ -6306,6 +6306,7 @@ def cmd_risk_metrics(args: argparse.Namespace) -> int:
             print(f"Annualized Vol:      {metrics['volatility']:>10.2%}")
             print()
             print(f"Sharpe Ratio:        {metrics['sharpe']:>10.3f}")
+            print(f"Sharpe (Lo autocorr):{metrics['lo_sharpe']:>10.3f}")
             print(f"Sortino Ratio:       {metrics['sortino']:>10.3f}")
             print(f"Calmar Ratio:        {metrics['calmar']:>10.3f}")
             print(f"Burke Ratio:         {metrics['burke']:>10.3f}")

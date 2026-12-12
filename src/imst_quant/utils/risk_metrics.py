@@ -280,7 +280,7 @@ def calculate_all_metrics(
         return_col: Column name if returns is a DataFrame.
 
     Returns:
-        Dictionary with keys: sharpe, sortino, max_drawdown, var, calmar,
+        Dictionary with keys: sharpe, lo_sharpe (autocorrelation-adjusted), sortino, max_drawdown, var, calmar,
         omega, gain_to_pain, burke, tail_ratio, rachev, upside_potential,
         ulcer_index, martin, pain, sterling, max_dd_duration (bars),
         profit_factor, common_sense,
@@ -309,6 +309,7 @@ def calculate_all_metrics(
 
     return {
         "sharpe": sharpe_ratio(ret_series, risk_free_rate, periods_per_year),
+        "lo_sharpe": lo_adjusted_sharpe(ret_series, risk_free_rate, periods_per_year),
         "sortino": sortino_ratio(ret_series, risk_free_rate, periods_per_year),
         "max_drawdown": max_drawdown(ret_series),
         "var": value_at_risk(ret_series, var_confidence),
@@ -823,3 +824,48 @@ def common_sense_ratio(
     if pf == 0 or tr == 0:
         return 0.0
     return float(pf * tr)
+
+
+def lo_adjusted_sharpe(
+    returns: Union[pl.Series, pl.DataFrame],
+    risk_free_rate: float = 0.0,
+    periods_per_year: int = 252,
+    max_lag: int = 10,
+    return_col: str = "returns",
+) -> float:
+    """Annualized Sharpe ratio corrected for serial correlation (Lo, 2002).
+
+    sqrt(q) annualization assumes iid returns. Positively autocorrelated
+    returns (smoothed marks, illiquid holdings, trend overlays) make the
+    q-period variance larger than q times the one-period variance, so the
+    naive Sharpe overstates risk-adjusted skill. Lo's factor is
+    q / sqrt(q + 2 * sum_{k=1}^{L} (q - k) * rho_k).
+
+    Args:
+        returns: Series or DataFrame containing return data.
+        risk_free_rate: Per-period risk-free rate.
+        periods_per_year: Annualization horizon q.
+        max_lag: Autocorrelation lags L included; higher lags assumed zero.
+            Capped at q - 1 and n // 4 to avoid fitting noise.
+        return_col: Column name if returns is a DataFrame.
+
+    Returns:
+        Adjusted annualized Sharpe; 0.0 on zero volatility, NaN when the
+        sample autocorrelations imply a non-positive aggregated variance.
+    """
+    r = _clean_returns(returns, return_col).to_numpy() - risk_free_rate
+    n = r.size
+    if n < 2:
+        return 0.0
+    std = r.std(ddof=1)
+    if std == 0:
+        return 0.0
+    q = periods_per_year
+    lags = max(0, min(max_lag, q - 1, n // 4))
+    d = r - r.mean()
+    denom = float(d @ d)
+    rho = [float(d[k:] @ d[:-k]) / denom for k in range(1, lags + 1)]
+    agg = q + 2 * sum((q - k) * rho[k - 1] for k in range(1, lags + 1))
+    if agg <= 0:
+        return float("nan")
+    return float(r.mean() / std * q / np.sqrt(agg))
