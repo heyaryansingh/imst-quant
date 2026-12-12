@@ -99,8 +99,10 @@ def cornish_fisher_var(
     mu = np.mean(arr)
     sigma = np.std(arr, ddof=1)
 
-    if sigma == 0:
-        return 0.0
+    # Constant returns leave float-noise sigma (not exactly 0), which made
+    # skew/kurtosis NaN; the loss is deterministic, so VaR is just -mu.
+    if sigma == 0 or np.ptp(arr) == 0:
+        return max(float(-mu), 0.0)
 
     s = float(stats.skew(arr, bias=False))
     k = float(stats.kurtosis(arr, bias=False))  # excess kurtosis
@@ -234,7 +236,8 @@ def jarque_bera_test(
     """
     arr = _to_array(returns, return_col)
 
-    if len(arr) < 4:
+    # Constant samples have undefined skew/kurtosis (scipy returns NaN).
+    if len(arr) < 4 or np.ptp(arr) == 0:
         return {
             "statistic": 0.0,
             "pvalue": 1.0,
