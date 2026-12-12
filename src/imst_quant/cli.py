@@ -8260,6 +8260,9 @@ def cmd_tail_risk(args: argparse.Namespace) -> int:
             print(f"{pct} EVT VaR:        {metrics['evt_var']:>10.2%}")
             print(f"Tail Ratio:          {metrics['tail_ratio']:>10.3f}")
             print(f"Omega Ratio:         {metrics['omega_ratio']:>10.3f}")
+            hill = metrics["hill_tail_index"]
+            if hill is not None:
+                print(f"Hill Tail Index:     {hill:>10.2f}")
             if args.capital is not None:
                 print()
                 print(f"Capital:             {args.capital:>10,.2f}")
@@ -8268,6 +8271,11 @@ def cmd_tail_risk(args: argparse.Namespace) -> int:
             print()
             if metrics["tail_ratio"] and metrics["tail_ratio"] < 1.0:
                 print("Left tail is fatter than the right: losses cluster harder than gains.")
+            if hill is not None and hill <= 2:
+                print("Hill tail index <= 2: loss variance may be infinite; volatility-based")
+                print("VaR and Sharpe understate the tail. Trust CVaR/EVT numbers instead.")
+            elif hill is not None and hill <= 4:
+                print("Hill tail index <= 4: power-law loss tail; kurtosis estimates are unstable.")
             if returns.len() < 10 * 21:
                 print("Fewer than 10 blocks of 21 periods: EVT VaR falls back to the")
                 print("empirical quantile and understates rare losses.")

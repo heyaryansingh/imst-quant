@@ -9,6 +9,7 @@ Functions:
     tail_ratio: Ratio of right tail to left tail
     omega_ratio: Probability-weighted ratio of gains to losses
     extreme_value_at_risk: EVT-based VaR for extreme quantiles
+    hill_tail_index: Hill estimator of the loss tail's power-law exponent
     tail_dependency: Measure tail dependency between assets
     stress_test_scenarios: Apply historical/hypothetical stress scenarios
 
@@ -206,6 +207,40 @@ def extreme_value_at_risk(
         return float(-var) if var is not None else 0.0
 
 
+def hill_tail_index(
+    returns: Union[pl.Series, pl.DataFrame],
+    tail_fraction: float = 0.05,
+    return_col: str = "returns",
+) -> Optional[float]:
+    """Hill estimator of the left (loss) tail index alpha.
+
+    Fits P(loss > x) ~ x^-alpha to the largest ``tail_fraction`` of losses.
+    Lower alpha means fatter tails: alpha <= 4 implies infinite kurtosis (so
+    kurtosis-based risk numbers are unstable), alpha <= 2 infinite variance
+    (so volatility-based VaR understates the tail). Normal returns have no
+    power-law tail and score high (roughly 4+ at typical sample sizes).
+
+    Args:
+        returns: Series or DataFrame containing return data.
+        tail_fraction: Share of observations treated as the tail (default 5%).
+        return_col: Column name if returns is a DataFrame.
+
+    Returns:
+        Tail index alpha, or None when fewer than 10 losses fall in the tail
+        (too few for a stable estimate) or the tail losses are all equal.
+    """
+    if not 0 < tail_fraction < 1:
+        raise ValueError(f"tail_fraction must be in (0, 1), got {tail_fraction}")
+    ret_np = _clean_returns(returns, return_col).to_numpy().astype(float)
+    losses = np.sort(-ret_np[np.isfinite(ret_np)])[::-1]
+    k = int(len(losses) * tail_fraction)
+    # Need k exceedances above a strictly positive threshold loss.
+    if k < 10 or losses[k] <= 0:
+        return None
+    mean_log_excess = float(np.mean(np.log(losses[:k] / losses[k])))
+    return 1.0 / mean_log_excess if mean_log_excess > 0 else None
+
+
 def tail_dependency(
     returns1: pl.Series,
     returns2: pl.Series,
@@ -331,7 +366,8 @@ def calculate_all_tail_metrics(
         return_col: Column name if returns is a DataFrame.
 
     Returns:
-        Dictionary with keys: cvar, tail_ratio, omega_ratio, evt_var.
+        Dictionary with keys: cvar, tail_ratio, omega_ratio, evt_var,
+        hill_tail_index (None when the sample is too small).
 
     Example:
         >>> returns = pl.Series([0.01, -0.02, 0.015, -0.005, 0.02])
@@ -346,4 +382,5 @@ def calculate_all_tail_metrics(
         "tail_ratio": tail_ratio(ret_series, percentile=confidence_level),
         "omega_ratio": omega_ratio(ret_series, threshold=0.0),
         "evt_var": extreme_value_at_risk(ret_series, confidence_level),
+        "hill_tail_index": hill_tail_index(ret_series),
     }
