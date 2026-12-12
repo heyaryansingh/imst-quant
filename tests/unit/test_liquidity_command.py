@@ -43,3 +43,25 @@ def test_asset_without_id_column_errors(tmp_path, capsys):
     code, out = _run(tmp_path, capsys, df, "--asset", "A")
     assert code == 1
     assert "asset" in out.lower()
+
+
+def test_high_low_spread_reported_per_asset(tmp_path, capsys):
+    # Flat bars carry no spread.
+    df = pl.DataFrame({
+        "asset_id": ["A"] * 3 + ["B"] * 3,
+        "high": [10.0] * 3 + [100.0] * 3,
+        "low": [10.0] * 3 + [100.0] * 3,
+        "close": [10.0] * 3 + [100.0] * 3,
+        "volume": [100.0] * 6,
+        "return_1d": [0.0] * 6,
+    })
+    code, out = _run(tmp_path, capsys, df)
+    assert code == 0
+    assert json.loads(out)["high_low_spread_estimate"] == 0.0
+
+
+def test_high_low_spread_null_without_ohlc(tmp_path, capsys):
+    df = pl.DataFrame({"close": [10.0] * 5, "volume": [100.0] * 5})
+    code, out = _run(tmp_path, capsys, df)
+    assert code == 0
+    assert json.loads(out)["high_low_spread_estimate"] is None

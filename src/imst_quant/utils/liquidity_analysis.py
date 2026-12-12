@@ -572,3 +572,67 @@ def calculate_vwap_deviation(
     )
 
     return df.drop("typical_price")
+
+
+def calculate_corwin_schultz_spread(
+    df: pl.DataFrame,
+    high_col: str = "high",
+    low_col: str = "low",
+    close_col: str = "close",
+    group_col: str | None = None,
+) -> float | None:
+    """Estimate the bid-ask spread from daily highs and lows (Corwin-Schultz 2012).
+
+    Daily highs are almost always buyer-initiated and lows seller-initiated, so
+    the high/low range mixes volatility with the spread. Volatility scales with
+    the horizon while the spread does not; comparing one-day ranges against the
+    two-day range separates them. Unlike Roll's measure, this does not collapse
+    to zero whenever returns happen to be positively autocorrelated.
+
+    Each two-day estimate is floored at zero (as in the paper) and the result is
+    their mean. When ``close_col`` is present, the next day's range is shifted by
+    any overnight gap outside it, per the paper's overnight-return adjustment.
+
+    Args:
+        df: OHLC data in time order.
+        high_col: Column name for the daily high.
+        low_col: Column name for the daily low.
+        close_col: Column name for the close (optional, used for the gap fix).
+        group_col: Asset column; pairs never span two assets when given.
+
+    Returns:
+        Average spread as a decimal (0.002 = 20 bps), or None when the columns
+        are missing or no valid consecutive pair of bars exists.
+    """
+    if high_col not in df.columns or low_col not in df.columns:
+        return None
+
+    import numpy as np
+
+    groups = (
+        [g for _, g in df.group_by(group_col, maintain_order=True)]
+        if group_col and group_col in df.columns
+        else [df]
+    )
+    k = 3 - 2 * np.sqrt(2)
+    estimates = []
+    for g in groups:
+        h = g[high_col].cast(pl.Float64).to_numpy()
+        lo = g[low_col].cast(pl.Float64).to_numpy()
+        h0, l0, h1, l1 = h[:-1], lo[:-1], h[1:].copy(), lo[1:].copy()
+        if close_col in g.columns:
+            c0 = g[close_col].cast(pl.Float64).to_numpy()[:-1]
+            # Overnight gap: shift day t+1's range so the prior close lies inside it.
+            up = np.where(np.isfinite(c0) & (c0 < l1), c0 - l1, 0.0)
+            down = np.where(np.isfinite(c0) & (c0 > h1), c0 - h1, 0.0)
+            h1, l1 = h1 + up + down, l1 + up + down
+        with np.errstate(divide="ignore", invalid="ignore"):
+            beta = np.log(h0 / l0) ** 2 + np.log(h1 / l1) ** 2
+            gamma = np.log(np.maximum(h0, h1) / np.minimum(l0, l1)) ** 2
+            alpha = (np.sqrt(2 * beta) - np.sqrt(beta)) / k - np.sqrt(gamma / k)
+            spread = 2 * (np.exp(alpha) - 1) / (1 + np.exp(alpha))
+        valid = (l0 > 0) & (l1 > 0) & (h0 >= l0) & (h1 >= l1) & np.isfinite(spread)
+        estimates.append(np.maximum(spread[valid], 0.0))
+
+    pooled = np.concatenate(estimates) if estimates else np.array([])
+    return float(pooled.mean()) if pooled.size else None

@@ -4885,6 +4885,7 @@ def cmd_liquidity(args: argparse.Namespace) -> int:
     from imst_quant.config.settings import Settings
     from imst_quant.utils.liquidity_analysis import (
         analyze_liquidity,
+        calculate_corwin_schultz_spread,
         estimate_market_impact,
     )
 
@@ -4914,6 +4915,9 @@ def cmd_liquidity(args: argparse.Namespace) -> int:
     df = df.with_columns(pl.col(pl.Float32, pl.Float64).fill_nan(None))
 
     metrics = analyze_liquidity(df)
+    hl_spread = calculate_corwin_schultz_spread(
+        df, group_col=asset_col if asset_col in df.columns else None
+    )
 
     if args.json:
         output = {
@@ -4922,6 +4926,7 @@ def cmd_liquidity(args: argparse.Namespace) -> int:
             "volume_volatility": metrics.volume_volatility,
             "amihud_illiquidity": metrics.amihud_illiquidity,
             "avg_spread_estimate": metrics.avg_spread_estimate,
+            "high_low_spread_estimate": hl_spread,
             "volume_concentration": metrics.volume_concentration,
             "liquidity_score": metrics.liquidity_score,
             "days_analyzed": metrics.days_analyzed,
@@ -4944,6 +4949,8 @@ def cmd_liquidity(args: argparse.Namespace) -> int:
         print()
         print(f"Amihud Illiquidity: {metrics.amihud_illiquidity:.2e}")
         print(f"Est. Spread:        {metrics.avg_spread_estimate:.4%}")
+        if hl_spread is not None:
+            print(f"High-Low Spread:    {hl_spread:.4%} (Corwin-Schultz)")
         print(f"Vol. Concentration: {metrics.volume_concentration:.1%}")
         print()
         print(f"Liquidity Score:    {metrics.liquidity_score:.1f}/100")
