@@ -541,13 +541,32 @@ def calculate_autocorrelation(
         >>> acf = calculate_autocorrelation(returns, max_lags=10)
         >>> print(f"Lag-1 autocorr: {acf.iloc[1]:.3f}")
     """
-    autocorr_values = [series.autocorr(lag=lag) for lag in range(max_lags + 1)]
-    acf = pd.Series(autocorr_values, index=range(max_lags + 1))
+    # Standard sample ACF (Box-Jenkins): demean once with the full-sample mean
+    # and divide by the full-sample variance. pandas' Series.autocorr instead
+    # re-correlates each shifted overlap with its own mean/std, which swings to
+    # +/-1 on short samples and returns NaN for flat stretches.
+    x = series.dropna().to_numpy(dtype=float)
+    x = x[np.isfinite(x)]
+    n = len(x)
+    flat = n == 0 or np.ptp(x) == 0  # demeaning a flat series leaves float noise
+    x = x - x.mean() if n else x
+    denom = 0.0 if flat else float(np.dot(x, x))
+    values = []
+    for lag in range(max_lags + 1):
+        if lag >= n:
+            values.append(np.nan)
+        elif denom == 0:
+            values.append(1.0 if lag == 0 else 0.0)
+        else:
+            values.append(float(np.dot(x[: n - lag], x[lag:]) / denom))
+    acf = pd.Series(values, index=range(max_lags + 1))
 
+    # lag 0 is always 1, so it is not a "significant" lag
+    band = 2 / np.sqrt(n) if n else np.inf
     logger.info("Autocorrelation computed",
                 max_lags=max_lags,
                 lag1_autocorr=acf.iloc[1] if len(acf) > 1 else None,
-                significant_lags=sum(abs(acf) > 2 / np.sqrt(len(series))))
+                significant_lags=int((acf.iloc[1:].abs() > band).sum()))
 
     return acf
 
