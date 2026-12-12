@@ -42,10 +42,13 @@ def _pnl_series(pnl: Union[pl.Series, pl.DataFrame], pnl_col: str = "pnl") -> pl
         pnl_col: Column name if pnl is a DataFrame.
 
     Returns:
-        Series of non-null PnL values.
+        Float64 Series of non-null, non-NaN PnL values.
     """
     series = pnl[pnl_col] if isinstance(pnl, pl.DataFrame) else pnl
-    return series.drop_nulls()
+    # Polars sorts NaN above every number, so a NaN trade would count as a
+    # winner and poison every sum/mean; treat it like a missing trade.
+    series = series.cast(pl.Float64, strict=False).fill_nan(None).drop_nulls()
+    return series
 
 
 def calculate_win_rate(
@@ -377,7 +380,9 @@ def calculate_trade_metrics(
     # Add R-multiple if risk column exists. Pair the columns before dropping
     # nulls so the two series stay aligned trade for trade.
     if risk_col in trades.columns:
-        paired = trades.select(pnl_col, risk_col).drop_nulls()
+        paired = trades.select(
+            pl.col(pnl_col, risk_col).cast(pl.Float64, strict=False).fill_nan(None)
+        ).drop_nulls()
         r_multiples = calculate_r_multiples(paired[pnl_col], paired[risk_col])
         avg_r = r_multiples.mean()
         metrics["avg_r_multiple"] = float(avg_r) if avg_r is not None else 0.0

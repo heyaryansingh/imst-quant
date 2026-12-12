@@ -162,3 +162,13 @@ def test_trade_metrics_handle_an_all_null_frame():
     trades = pl.DataFrame({"pnl": [None, None]}, schema={"pnl": pl.Float64})
 
     assert calculate_trade_metrics(trades)["total_trades"] == 0
+
+
+def test_nan_trades_are_dropped_not_counted_as_winners():
+    metrics = calculate_trade_metrics(
+        pl.DataFrame({"pnl": [100.0, float("nan"), -50.0], "risk": [50.0, 50.0, float("nan")]})
+    )
+    assert metrics["total_trades"] == 2
+    assert metrics["win_rate"] == pytest.approx(0.5)
+    assert metrics["expectancy"] == pytest.approx(25.0)
+    assert metrics["avg_r_multiple"] == pytest.approx(2.0)
