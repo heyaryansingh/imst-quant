@@ -4694,6 +4694,7 @@ def cmd_journal(args: argparse.Namespace) -> int:
                 "profit_factor": stats.profit_factor,
                 "expectancy": stats.expectancy,
                 "avg_r_multiple": stats.avg_r_multiple,
+                "sqn": stats.sqn,
                 "largest_win": stats.largest_win,
                 "largest_loss": stats.largest_loss,
             }

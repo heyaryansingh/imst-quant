@@ -22,11 +22,14 @@ Example:
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+
+from imst_quant.utils.trade_performance import system_quality_number
 
 
 @dataclass
@@ -174,6 +177,7 @@ class JournalStatistics:
         profit_factor: Ratio of gross profits to gross losses.
         expectancy: Expected value per trade.
         avg_r_multiple: Average R-multiple across trades.
+        sqn: Van Tharp System Quality Number of the R-multiples (None below 2 trades).
         largest_win: Largest single winning trade.
         largest_loss: Largest single losing trade.
         avg_holding_time: Average time in trade (hours).
@@ -193,6 +197,7 @@ class JournalStatistics:
     profit_factor: float = 0.0
     expectancy: float = 0.0
     avg_r_multiple: float | None = None
+    sqn: float | None = None
     largest_win: float = 0.0
     largest_loss: float = 0.0
     avg_holding_time_hours: float = 0.0
@@ -440,6 +445,8 @@ class TradeJournal:
         r_multiples = [t.r_multiple for t in trades if t.r_multiple is not None]
         if r_multiples:
             stats.avg_r_multiple = sum(r_multiples) / len(r_multiples)
+            sqn = system_quality_number(r_multiples)
+            stats.sqn = None if math.isnan(sqn) else sqn
 
         # Holding time
         holding_times = []
@@ -657,6 +664,8 @@ class TradeJournal:
 
         if stats.avg_r_multiple is not None:
             lines.append(f"Avg R-Multiple:      {stats.avg_r_multiple:.2f}R")
+        if stats.sqn is not None:
+            lines.append(f"System Quality (SQN): {stats.sqn:.2f}")
 
         lines.append("")
         lines.append("=" * 50)

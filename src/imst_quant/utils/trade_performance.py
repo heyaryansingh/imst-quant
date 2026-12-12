@@ -24,7 +24,8 @@ Example:
     >>> print(f"Profit Factor: {metrics['profit_factor']:.2f}")
 """
 
-from typing import Dict, Union
+import math
+from typing import Dict, Sequence, Union
 
 import polars as pl
 
@@ -175,6 +176,32 @@ def calculate_r_multiples(
     return pnl / risk_safe
 
 
+def system_quality_number(r_multiples: Sequence[float], cap: int = 100) -> float:
+    """Van Tharp System Quality Number: sqrt(min(N, cap)) * mean(R) / std(R).
+
+    Scores how reliably a system earns its expectancy per unit of risk.
+    Rough bands: <1.6 poor, 1.6-2 average, 2-3 good, 3-5 excellent, >5 superb.
+    N is capped (default 100) so a huge trade count can't inflate a thin edge.
+
+    Args:
+        r_multiples: Per-trade R-multiples (PnL / initial risk). Non-finite
+            values are dropped.
+        cap: Maximum trade count used in the sqrt(N) term.
+
+    Returns:
+        SQN, or NaN with fewer than 2 trades or zero R dispersion.
+    """
+    r = [float(x) for x in r_multiples if x is not None and math.isfinite(float(x))]
+    n = len(r)
+    if n < 2:
+        return float("nan")
+    mean = sum(r) / n
+    std = math.sqrt(sum((x - mean) ** 2 for x in r) / (n - 1))
+    if std == 0:
+        return float("nan")
+    return math.sqrt(min(n, cap)) * mean / std
+
+
 def calculate_average_win_loss(
     pnl: Union[pl.Series, pl.DataFrame], pnl_col: str = "pnl"
 ) -> Dict[str, float]:
@@ -291,6 +318,7 @@ def calculate_trade_metrics(
             - max_win_streak: Maximum consecutive wins
             - max_loss_streak: Maximum consecutive losses
             - avg_r_multiple: Average R-multiple (if risk_col available)
+            - sqn: Van Tharp System Quality Number (if risk_col available)
 
     Example:
         >>> trades = pl.DataFrame({
@@ -353,5 +381,6 @@ def calculate_trade_metrics(
         r_multiples = calculate_r_multiples(paired[pnl_col], paired[risk_col])
         avg_r = r_multiples.mean()
         metrics["avg_r_multiple"] = float(avg_r) if avg_r is not None else 0.0
+        metrics["sqn"] = system_quality_number(r_multiples.to_list())
 
     return metrics
