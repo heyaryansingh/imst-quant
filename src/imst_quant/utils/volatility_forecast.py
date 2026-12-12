@@ -291,6 +291,59 @@ def garman_klass_volatility(
     return vol
 
 
+def rogers_satchell_volatility(
+    open_: pd.Series,
+    high: pd.Series,
+    low: pd.Series,
+    close: pd.Series,
+    window: int = 21,
+    annualize: bool = True,
+    trading_days: int = 252,
+) -> pd.Series:
+    """Rogers-Satchell (1991) volatility: unbiased under non-zero drift.
+
+    Per-bar variance is ln(H/C)ln(H/O) + ln(L/C)ln(L/O), which (unlike
+    Parkinson / Garman-Klass) does not overstate volatility for trending assets.
+    """
+    rs = np.log(high / close) * np.log(high / open_) + np.log(low / close) * np.log(low / open_)
+    vol = np.sqrt(rs.rolling(window=window).mean())
+    if annualize:
+        vol = vol * np.sqrt(trading_days)
+    return vol
+
+
+def yang_zhang_volatility(
+    open_: pd.Series,
+    high: pd.Series,
+    low: pd.Series,
+    close: pd.Series,
+    window: int = 21,
+    annualize: bool = True,
+    trading_days: int = 252,
+) -> pd.Series:
+    """Yang-Zhang (2000) volatility: drift-independent and handles opening gaps.
+
+    sigma^2 = sigma_overnight^2 + k * sigma_open_close^2 + (1 - k) * sigma_RS^2
+    with k = 0.34 / (1.34 + (n + 1) / (n - 1)). Minimum-variance OHLC estimator
+    when prices gap between sessions; first bar is NaN (needs prior close).
+    """
+    if window < 2:
+        raise ValueError("window must be >= 2 for Yang-Zhang")
+    overnight = np.log(open_ / close.shift(1))
+    open_close = np.log(close / open_)
+    rs = np.log(high / close) * np.log(high / open_) + np.log(low / close) * np.log(low / open_)
+    k = 0.34 / (1.34 + (window + 1) / (window - 1))
+    variance = (
+        overnight.rolling(window).var()
+        + k * open_close.rolling(window).var()
+        + (1 - k) * rs.rolling(window).mean()
+    )
+    vol = np.sqrt(variance)
+    if annualize:
+        vol = vol * np.sqrt(trading_days)
+    return vol
+
+
 def volatility_forecast(
     returns: pd.Series,
     method: str = "ewma",

@@ -632,6 +632,11 @@ Examples:
         "--cone", action="store_true", help="Generate volatility cone analysis"
     )
     volatility_parser.add_argument(
+        "--range-estimators",
+        action="store_true",
+        help="Add OHLC range estimators (Parkinson, Garman-Klass, Rogers-Satchell, Yang-Zhang); needs open/high/low/close columns",
+    )
+    volatility_parser.add_argument(
         "--json", action="store_true", help="Output results as JSON"
     )
 
@@ -5744,6 +5749,33 @@ def cmd_volatility(args: argparse.Namespace) -> int:
             "median": cone.median_vol,
         }
 
+    if getattr(args, "range_estimators", False):
+        from imst_quant.utils.volatility_forecast import (
+            garman_klass_volatility,
+            parkinson_volatility,
+            rogers_satchell_volatility,
+            yang_zhang_volatility,
+        )
+
+        missing = [c for c in ("open", "high", "low", "close") if c not in df.columns]
+        if missing:
+            print(f"Error: --range-estimators needs columns: {', '.join(missing)}")
+            return 1
+        ohlc = df.select(["open", "high", "low", "close"]).drop_nulls().to_pandas()
+        o, h, lo, c = (ohlc[k] for k in ("open", "high", "low", "close"))
+        if len(ohlc) <= args.span or args.span < 2:
+            print(f"Error: need more than {args.span} OHLC rows (and --span >= 2) for range estimators")
+            return 1
+        estimators = {
+            "parkinson": parkinson_volatility(h, lo, window=args.span),
+            "garman_klass": garman_klass_volatility(o, h, lo, c, window=args.span),
+            "rogers_satchell": rogers_satchell_volatility(o, h, lo, c, window=args.span),
+            "yang_zhang": yang_zhang_volatility(o, h, lo, c, window=args.span),
+        }
+        output["range_estimators"] = {
+            k: (float(v.iloc[-1]) if v.iloc[-1] == v.iloc[-1] else None) for k, v in estimators.items()
+        }
+
     if args.json:
         print(json_module.dumps(output, indent=2))
     else:
@@ -5770,6 +5802,10 @@ def cmd_volatility(args: argparse.Namespace) -> int:
             c = output["volatility_cone"]
             for i, w in enumerate(c["windows"]):
                 print(f"  {w:3d}d: Current={c['current'][i]:.2%} | Range=[{c['min'][i]:.2%}, {c['max'][i]:.2%}] | Median={c['median'][i]:.2%}")
+        if "range_estimators" in output:
+            print(f"\nRange Estimators ({args.span}-bar, annualized):")
+            for name, vol in output["range_estimators"].items():
+                print(f"  {name}: {vol:.2%}" if vol is not None else f"  {name}: n/a")
 
     return 0
 
