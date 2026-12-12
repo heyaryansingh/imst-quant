@@ -6,6 +6,7 @@ import polars as pl
 import pytest
 
 from imst_quant.utils.trade_analytics import (
+    calculate_trade_metrics,
     calculate_consecutive_metrics,
     calculate_drawdown_duration,
 )
@@ -77,3 +78,11 @@ def test_drawdown_open_from_the_second_bar():
 
     assert dd["max_drawdown_duration_days"] == pytest.approx(2.0)
     assert dd["current_drawdown_duration_days"] == pytest.approx(2.0)
+
+
+def test_trade_metrics_skip_missing_pnl_and_flat_book_profit_factor():
+    m = calculate_trade_metrics(pl.DataFrame({"pnl": [100.0, None, float("nan"), -50.0]}))
+    assert m["total_trades"] == 2
+    assert m["win_rate"] == 0.5
+    flat = calculate_trade_metrics(pl.DataFrame({"pnl": [0.0, 0.0]}))
+    assert flat["profit_factor"] == 0.0

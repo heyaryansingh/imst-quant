@@ -40,7 +40,14 @@ def calculate_trade_metrics(
         - expectancy: Expected value per trade
         - profit_factor: Ratio of gross profit to gross loss
         - avg_trade_duration_hours: Average time in position
+
+        Trades with null/NaN PnL are excluded: polars ranks NaN above every
+        number, so they would otherwise count as winners and dilute win rate.
     """
+    if pnl_col in df.columns:
+        df = df.with_columns(
+            pl.col(pnl_col).cast(pl.Float64, strict=False).fill_nan(None)
+        ).drop_nulls(pnl_col)
     if df.is_empty():
         return {
             "total_trades": 0,
@@ -69,7 +76,10 @@ def calculate_trade_metrics(
     gross_profit = winning_trades[pnl_col].sum() if num_wins > 0 else 0.0
     gross_loss = abs(losing_trades[pnl_col].sum()) if num_losses > 0 else 0.0
 
-    profit_factor = gross_profit / gross_loss if gross_loss > 0 else float('inf')
+    if gross_loss > 0:
+        profit_factor = gross_profit / gross_loss
+    else:
+        profit_factor = float('inf') if gross_profit > 0 else 0.0
     expectancy = (win_rate * avg_win) - ((1 - win_rate) * avg_loss)
 
     # Calculate average trade duration
