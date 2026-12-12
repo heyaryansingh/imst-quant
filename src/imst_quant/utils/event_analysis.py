@@ -79,20 +79,25 @@ class EventStudyAnalyzer:
         except KeyError:
             return {"error": "Event date not in price data"}
 
-        # Estimation period (before event)
-        est_start = max(0, event_idx - estimation_window - event_window[0])
-        est_end = event_idx + event_window[0]
+        # Estimation period: the `estimation_window` bars just before the
+        # event window opens (event_window[0] is <= 0).
+        event_start = event_idx + event_window[0]
+        if event_start < 0:
+            # A negative iloc start would silently wrap to the end of the data.
+            return {"error": "Event window starts before the price data"}
+        est_end = event_start
+        est_start = max(0, est_end - estimation_window)
 
-        # Get returns for estimation
-        estimation_returns = self.returns[ticker].iloc[est_start:est_end]
+        market = self.returns.mean(axis=1)
+        est = pd.DataFrame(
+            {"y": self.returns[ticker].iloc[est_start:est_end], "m": market.iloc[est_start:est_end]}
+        ).dropna()  # pct_change leaves a NaN first row that poisoned lstsq
+        if len(est) < 3:
+            return {"error": "Not enough estimation-window returns"}
 
         # Market model: estimate alpha and beta
-        market_returns = self.returns.mean(axis=1).iloc[est_start:est_end]
-
-        # Simple regression
-        X = np.column_stack([np.ones(len(market_returns)), market_returns])
-        y = estimation_returns
-
+        X = np.column_stack([np.ones(len(est)), est["m"].to_numpy()])
+        y = est["y"].to_numpy()
         try:
             beta = np.linalg.lstsq(X, y, rcond=None)[0]
             alpha, market_beta = beta[0], beta[1]
@@ -100,11 +105,10 @@ class EventStudyAnalyzer:
             alpha, market_beta = 0, 1
 
         # Event period returns
-        event_start = event_idx + event_window[0]
         event_end = min(len(self.returns), event_idx + event_window[1] + 1)
 
         actual_returns = self.returns[ticker].iloc[event_start:event_end]
-        market_event_returns = self.returns.mean(axis=1).iloc[event_start:event_end]
+        market_event_returns = market.iloc[event_start:event_end]
 
         # Expected returns using market model
         expected_returns = alpha + market_beta * market_event_returns
@@ -115,10 +119,16 @@ class EventStudyAnalyzer:
         # Cumulative abnormal return (CAR)
         car = abnormal_returns.sum()
 
-        # T-statistic
-        estimation_std = estimation_returns.std()
-        n_event_days = len(abnormal_returns)
-        t_stat = car / (estimation_std * np.sqrt(n_event_days))
+        # T-statistic: scale by the market model's residual sigma, not the raw
+        # return sigma (which counts market moves as noise and hides real CARs).
+        residuals = y - X @ np.array([alpha, market_beta])
+        resid_std = float(np.sqrt(np.sum(residuals**2) / max(len(y) - 2, 1)))
+        n_event_days = int(abnormal_returns.notna().sum())
+        t_stat = (
+            car / (resid_std * np.sqrt(n_event_days))
+            if resid_std > 0 and n_event_days > 0
+            else float("nan")
+        )
 
         return {
             'event_id': event.event_id,
