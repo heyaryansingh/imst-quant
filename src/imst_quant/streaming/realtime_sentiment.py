@@ -22,17 +22,20 @@ class SentimentWindow:
     window_minutes: int = 60  # Window size in minutes
     values: deque = field(default_factory=deque)
     timestamps: deque = field(default_factory=deque)
+    weights: deque = field(default_factory=deque)
 
-    def add(self, timestamp: datetime, value: float) -> None:
-        """Add a new sentiment value to the window."""
+    def add(self, timestamp: datetime, value: float, weight: float = 1.0) -> None:
+        """Add a new sentiment value, and its averaging weight, to the window."""
         self.values.append(value)
         self.timestamps.append(timestamp)
+        self.weights.append(weight)
 
         # Remove values outside the window
         cutoff = timestamp - timedelta(minutes=self.window_minutes)
         while self.timestamps and self.timestamps[0] < cutoff:
             self.timestamps.popleft()
             self.values.popleft()
+            self.weights.popleft()
 
     def get_stats(self) -> Dict[str, float]:
         """Calculate statistics for the current window."""
@@ -46,14 +49,19 @@ class SentimentWindow:
                 "sum": 0.0,
             }
 
-        vals = np.array(self.values)
+        vals = np.array(self.values, dtype=float)
+        weights = np.array(self.weights, dtype=float)
+        total = weights.sum()
+        # All-zero weights carry no opinion: report neutral
+        mean = float(weights @ vals / total) if total > 0 else 0.0
+        var = float(weights @ (vals - mean) ** 2 / total) if total > 0 else 0.0
         return {
             "count": len(vals),
-            "mean": float(vals.mean()),
-            "std": float(vals.std()),
+            "mean": mean,
+            "std": var**0.5,
             "min": float(vals.min()),
             "max": float(vals.max()),
-            "sum": float(vals.sum()),
+            "sum": float(weights @ vals),
         }
 
 
@@ -119,9 +127,6 @@ class RealtimeSentimentAggregator:
         # Asset-level sentiment windows
         self.asset_windows: Dict[str, Dict[str, SentimentWindow]] = {}
 
-        # Historical values for momentum and anomaly detection
-        self.historical_means: Dict[str, deque] = {}
-
         logger.info(
             "realtime_sentiment_aggregator_initialized",
             short_window=self.config.short_window,
@@ -153,32 +158,30 @@ class RealtimeSentimentAggregator:
                 "medium": SentimentWindow(window_minutes=self.config.medium_window),
                 "long": SentimentWindow(window_minutes=self.config.long_window),
             }
-            self.historical_means[asset] = deque(maxlen=100)
 
-        # Apply weighting
-        weighted_sentiment = sentiment
+        # Weights scale how much a post counts in the window average, not its
+        # score, so the aggregate stays on the same scale as the inputs
+        weight = 1.0
 
         if self.config.use_influence_weighting and influence_score is not None:
             if influence_score >= self.config.min_influence_score:
-                weighted_sentiment *= influence_score
+                weight *= influence_score
             else:
                 # Filter out low-influence posts
                 return
 
         if self.config.use_volume_weighting and volume is not None:
-            # Volume weighting with exponential decay
-            volume_weight = min(volume / 100.0, 5.0)  # Cap at 5x
-            weighted_sentiment *= volume_weight
+            weight *= min(max(volume, 0) / 100.0, 5.0)  # Cap at 5x
 
         # Add to all windows
         for window in self.asset_windows[asset].values():
-            window.add(timestamp, weighted_sentiment)
+            window.add(timestamp, sentiment, weight)
 
         logger.debug(
             "sentiment_added",
             asset=asset,
             sentiment=sentiment,
-            weighted_sentiment=weighted_sentiment,
+            weight=weight,
             timestamp=timestamp.isoformat(),
         )
 
@@ -221,14 +224,12 @@ class RealtimeSentimentAggregator:
             asset,
             sentiment,
             long_stats["mean"],
-            long_stats["std"]
+            long_stats["std"],
+            long_stats["count"],
         )
 
         # Confidence based on sample size
         confidence = min(short_stats["count"] / 30.0, 1.0)
-
-        # Store current mean for momentum tracking
-        self.historical_means[asset].append(sentiment)
 
         signal = {
             "sentiment": sentiment,
@@ -269,7 +270,8 @@ class RealtimeSentimentAggregator:
         asset: str,
         current: float,
         long_mean: float,
-        long_std: float
+        long_std: float,
+        n_samples: int,
     ) -> float:
         """Detect anomalous sentiment using z-score.
 
@@ -278,12 +280,13 @@ class RealtimeSentimentAggregator:
             current: Current sentiment value
             long_mean: Long-term mean
             long_std: Long-term standard deviation
+            n_samples: Observations in the long-term window
 
         Returns:
             Anomaly score (0 = normal, 1 = anomalous)
         """
         # Need minimum samples for reliable anomaly detection
-        if len(self.historical_means.get(asset, [])) < self.config.min_samples_for_anomaly:
+        if n_samples < self.config.min_samples_for_anomaly:
             return 0.0
 
         if long_std == 0:
@@ -476,8 +479,6 @@ class RealtimeSentimentAggregator:
         """
         if asset in self.asset_windows:
             del self.asset_windows[asset]
-        if asset in self.historical_means:
-            del self.historical_means[asset]
         logger.info("asset_reset", asset=asset)
 
     def get_summary(self) -> Dict[str, any]:
