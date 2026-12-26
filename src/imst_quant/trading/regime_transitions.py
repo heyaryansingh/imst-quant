@@ -43,7 +43,11 @@ class RegimeTransition:
 
 @dataclass
 class RegimeStats:
-    """Statistics for a specific regime period."""
+    """Statistics for a regime, pooled over every period spent in it.
+
+    duration_days counts the observations in the regime, not the calendar span
+    from start_date (first day in it) to end_date (last day in it).
+    """
     regime: RegimeType
     start_date: datetime
     end_date: datetime
@@ -67,13 +71,14 @@ def detect_volatility_regimes(
         threshold_percentile: Percentile to separate high/low vol (0-1)
 
     Returns:
-        Series with regime labels: HIGH_VOL or LOW_VOL
+        Series with regime labels: HIGH_VOL or LOW_VOL (NaN during warm-up)
     """
     # Calculate rolling volatility (annualized)
     rolling_vol = returns.rolling(window=window).std() * np.sqrt(252)
 
-    # Define threshold
-    threshold = rolling_vol.quantile(threshold_percentile)
+    # Threshold from volatility seen so far: a full-sample quantile would label
+    # early days using crashes that had not happened yet
+    threshold = rolling_vol.expanding(min_periods=window).quantile(threshold_percentile)
 
     # Classify regimes
     regimes = pd.Series(index=returns.index, dtype=str)
@@ -99,26 +104,29 @@ def detect_trend_regimes(
 
     Returns:
         Series with regime labels: BULL_TREND, BEAR_TREND, or CONSOLIDATION
+        (NaN until long_window prices are available)
     """
     sma_short = prices.rolling(window=short_window).mean()
     sma_long = prices.rolling(window=long_window).mean()
 
-    # Calculate average directional movement
-    high_low = prices.rolling(window=short_window).apply(lambda x: x.max() - x.min())
-    atr = prices.pct_change().abs().rolling(window=short_window).mean()
-    trend_strength = high_low / (atr * short_window)
+    # Range covered relative to distance travelled: 1 is a straight line, near 0
+    # is chop. Both are in price units, so the price level cancels out.
+    rolling = prices.rolling(window=short_window)
+    travelled = prices.diff().abs().rolling(window=short_window - 1).sum()
+    trend_strength = (rolling.max() - rolling.min()) / travelled.where(travelled > 0)
 
     regimes = pd.Series(index=prices.index, dtype=str)
 
     # Strong trend when MA spread is wide AND directional movement is high
-    strong_trend_mask = trend_strength > trend_strength.quantile(0.6)
+    # (compared with the strength seen so far, not with the future)
+    strong_trend_mask = trend_strength > trend_strength.expanding().quantile(0.6)
 
     bull_mask = (sma_short > sma_long) & strong_trend_mask
     bear_mask = (sma_short < sma_long) & strong_trend_mask
 
     regimes[bull_mask] = RegimeType.BULL_TREND.value
     regimes[bear_mask] = RegimeType.BEAR_TREND.value
-    regimes[~(bull_mask | bear_mask)] = RegimeType.CONSOLIDATION.value
+    regimes[~(bull_mask | bear_mask) & sma_long.notna()] = RegimeType.CONSOLIDATION.value
 
     return regimes
 
@@ -187,7 +195,7 @@ def identify_transitions(
     regime_lengths = regimes.groupby(regime_runs).transform('count')
     filtered_regimes = regimes.copy()
     filtered_regimes[regime_lengths < min_regime_duration] = np.nan
-    filtered_regimes = filtered_regimes.fillna(method='ffill')
+    filtered_regimes = filtered_regimes.ffill()
 
     transitions = []
     prev_regime = None
@@ -235,21 +243,10 @@ def regime_performance_stats(
             continue
 
         mask = regimes == regime_value
-        regime_returns = returns[mask]
+        regime_returns = returns[mask].dropna()
 
         if len(regime_returns) == 0:
             continue
-
-        # Find regime periods
-        regime_blocks = mask.astype(int).diff().fillna(0)
-        starts = regime_blocks[regime_blocks == 1].index
-        ends = regime_blocks[regime_blocks == -1].index
-
-        # Handle edge cases
-        if mask.iloc[0]:
-            starts = [regime_returns.index[0]] + list(starts)
-        if mask.iloc[-1]:
-            ends = list(ends) + [regime_returns.index[-1]]
 
         # Compute stats across all periods
         avg_return = regime_returns.mean()
@@ -262,11 +259,6 @@ def regime_performance_stats(
         drawdown = (cum_returns - running_max) / running_max
         max_dd = drawdown.min()
 
-        # Use first/last dates
-        start_date = starts[0] if starts else regime_returns.index[0]
-        end_date = ends[-1] if ends else regime_returns.index[-1]
-        duration = (end_date - start_date).days
-
         try:
             regime_type = RegimeType(regime_value)
         except ValueError:
@@ -274,9 +266,9 @@ def regime_performance_stats(
 
         results[regime_value] = RegimeStats(
             regime=regime_type,
-            start_date=start_date,
-            end_date=end_date,
-            duration_days=duration,
+            start_date=regime_returns.index[0],
+            end_date=regime_returns.index[-1],
+            duration_days=len(regime_returns),
             avg_return=avg_return,
             volatility=volatility,
             sharpe_ratio=sharpe,
@@ -310,16 +302,19 @@ def transition_impact_analysis(
         if trans_idx + forward_days >= len(returns):
             continue
 
-        forward_rets = returns.iloc[trans_idx:trans_idx + forward_days]
+        # Starts the day after: the transition day's own return is already in
+        forward_rets = returns.iloc[trans_idx + 1:trans_idx + 1 + forward_days]
 
         results.append({
             "date": trans.date,
             "from_regime": trans.from_regime.value,
             "to_regime": trans.to_regime.value,
-            "forward_1d": forward_rets.iloc[1] if len(forward_rets) > 1 else np.nan,
-            "forward_5d": forward_rets.iloc[1:6].sum() if len(forward_rets) > 5 else np.nan,
-            "forward_20d": forward_rets.iloc[1:21].sum() if len(forward_rets) > 20 else np.nan,
-            "forward_vol_20d": forward_rets.iloc[1:21].std() * np.sqrt(252) if len(forward_rets) > 20 else np.nan,
+            "forward_1d": forward_rets.iloc[0] if len(forward_rets) >= 1 else np.nan,
+            "forward_5d": forward_rets.iloc[:5].sum() if len(forward_rets) >= 5 else np.nan,
+            "forward_20d": forward_rets.iloc[:20].sum() if len(forward_rets) >= 20 else np.nan,
+            "forward_vol_20d": (
+                forward_rets.iloc[:20].std() * np.sqrt(252) if len(forward_rets) >= 20 else np.nan
+            ),
         })
 
     return pd.DataFrame(results)

@@ -133,7 +133,8 @@ def stochastic_signal(
     lowest_low = df[low_col].rolling_min(window_size=k_period)
 
     # Calculate %K
-    stoch_k = 100 * (df[close_col] - lowest_low) / (highest_high - lowest_low)
+    # A window with no range has no position in it: 0/0 reads as the midpoint
+    stoch_k = (100 * (df[close_col] - lowest_low) / (highest_high - lowest_low)).fill_nan(50.0)
 
     # Calculate %D (moving average of %K)
     stoch_d = stoch_k.rolling_mean(window_size=d_period)
@@ -214,10 +215,12 @@ def bollinger_bands_signal(
     # Generate signals
     # Buy when price touches/crosses lower band
     # Sell when price touches/crosses upper band
+    # Bands collapsed onto a flat price are touched by definition, not a signal
+    has_width = pl.col("bb_upper") > pl.col("bb_lower")
     df = df.with_columns(
-        pl.when(pl.col(price_col) <= pl.col("bb_lower"))
+        pl.when(has_width & (pl.col(price_col) <= pl.col("bb_lower")))
         .then(1)  # Oversold (bounce expected)
-        .when(pl.col(price_col) >= pl.col("bb_upper"))
+        .when(has_width & (pl.col(price_col) >= pl.col("bb_upper")))
         .then(-1)  # Overbought (reversal expected)
         .otherwise(0)
         .alias("bb_signal")
@@ -315,23 +318,25 @@ def adx_trend_strength(
         >>> result = adx_trend_strength(df)
     """
     # Calculate directional movement
-    plus_dm = (df[high_col] - df[high_col].shift(1)).clip(lower_bound=0)
-    minus_dm = (df[low_col].shift(1) - df[low_col]).clip(lower_bound=0)
+    up_move = (df[high_col] - df[high_col].shift(1)).clip(lower_bound=0)
+    down_move = (df[low_col].shift(1) - df[low_col]).clip(lower_bound=0)
 
-    # Zero out when opposite movement is larger
-    plus_dm = pl.when(plus_dm > minus_dm).then(plus_dm).otherwise(0)
-    minus_dm = pl.when(minus_dm > plus_dm).then(minus_dm).otherwise(0)
+    # Only the larger move counts; equal moves cancel out
+    plus_dm = pl.when(up_move > down_move).then(up_move).otherwise(0)
+    minus_dm = pl.when(down_move > up_move).then(down_move).otherwise(0)
 
     # Calculate ATR for normalization
     df_temp = atr_volatility(df, high_col, low_col, close_col, period)
     atr = df_temp["atr"]
 
     # Calculate directional indicators
-    plus_di = 100 * (plus_dm.ewm_mean(span=period, adjust=False) / atr)
-    minus_di = 100 * (minus_dm.ewm_mean(span=period, adjust=False) / atr)
+    # 0/0 (no range, or no directional movement yet) means no direction. Left as
+    # NaN it would never leave the smoothing below, and NaN compares above 25.
+    plus_di = (100 * plus_dm.ewm_mean(span=period, adjust=False) / atr).fill_nan(0.0)
+    minus_di = (100 * minus_dm.ewm_mean(span=period, adjust=False) / atr).fill_nan(0.0)
 
     # Calculate DX
-    dx = 100 * ((plus_di - minus_di).abs() / (plus_di + minus_di))
+    dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di)).fill_nan(0.0)
 
     # Calculate ADX (EMA of DX)
     adx = dx.ewm_mean(span=period, adjust=False)
