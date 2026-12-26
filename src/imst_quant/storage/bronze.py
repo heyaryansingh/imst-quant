@@ -112,6 +112,33 @@ def raw_to_bronze_reddit(
         logger.info("bronze_reddit_written", date=d, rows=len(part))
 
 
+def _merge_price_files(source_dir: Path) -> pl.DataFrame:
+    """Combine every price JSON in a directory, newest retrieval winning.
+
+    Pulls overlap in dates but not always in tickers, so they have to be merged
+    before partitioning: writing each file in turn would leave only the last
+    file's tickers in a date's partition.
+    """
+    frames = []
+    for jf in sorted(source_dir.glob("*.json")):
+        try:
+            df = pl.read_json(jf)
+            if len(df) == 0:
+                continue
+            if "date" not in df.columns:
+                raise ValueError("no 'date' column")
+            frames.append(df)
+        except Exception as e:
+            logger.warning("skip_price_json", path=str(jf), error=str(e))
+    if not frames:
+        return pl.DataFrame()
+    df = pl.concat(frames, how="diagonal_relaxed")
+    if "retrieved_at" in df.columns:
+        df = df.sort("retrieved_at", nulls_last=False, maintain_order=True)
+    key = [c for c in ("exchange", "ticker", "symbol", "timestamp", "date") if c in df.columns]
+    return df.unique(key, keep="last", maintain_order=True)
+
+
 def raw_to_bronze_market(raw_dir: Path, bronze_dir: Path) -> None:
     """Convert raw market and crypto JSON to bronze-layer Parquet.
 
@@ -134,32 +161,14 @@ def raw_to_bronze_market(raw_dir: Path, bronze_dir: Path) -> None:
     raw_dir = Path(raw_dir)
     bronze_dir = Path(bronze_dir)
 
-    market_dir = raw_dir / "market"
-    if market_dir.exists():
-        for jf in market_dir.glob("*.json"):
-            try:
-                df = pl.read_json(jf)
-                if len(df) == 0:
-                    continue
-                for d in df["date"].unique().to_list():
-                    part = df.filter(pl.col("date") == d)
-                    out = bronze_dir / "market" / f"date={d}"
-                    out.mkdir(parents=True, exist_ok=True)
-                    part.write_parquet(out / "data.parquet", compression="zstd", use_pyarrow=True)
-            except Exception as e:
-                logger.warning("skip_market_json", path=str(jf), error=str(e))
-
-    crypto_dir = raw_dir / "crypto"
-    if crypto_dir.exists():
-        for jf in crypto_dir.glob("*.json"):
-            try:
-                df = pl.read_json(jf)
-                if len(df) == 0:
-                    continue
-                for d in df["date"].unique().to_list():
-                    part = df.filter(pl.col("date") == d)
-                    out = bronze_dir / "crypto" / f"date={d}"
-                    out.mkdir(parents=True, exist_ok=True)
-                    part.write_parquet(out / "data.parquet", compression="zstd", use_pyarrow=True)
-            except Exception as e:
-                logger.warning("skip_crypto_json", path=str(jf), error=str(e))
+    for source in ("market", "crypto"):
+        if not (raw_dir / source).exists():
+            continue
+        df = _merge_price_files(raw_dir / source)
+        if df.is_empty():
+            continue
+        for (d,), part in df.partition_by("date", as_dict=True).items():
+            out = bronze_dir / source / f"date={d}"
+            out.mkdir(parents=True, exist_ok=True)
+            part.write_parquet(out / "data.parquet", compression="zstd", use_pyarrow=True)
+        logger.info("bronze_prices_written", source=source, rows=len(df))

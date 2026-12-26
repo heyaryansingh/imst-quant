@@ -49,13 +49,17 @@ def load_influence_scores(
     influence_dir: Path,
     as_of_month: str,
 ) -> Dict[str, float]:
-    """Load influence scores for given month (carry forward for daily inference)."""
-    influence_dir = Path(influence_dir)
-    path = influence_dir / f"influence_{as_of_month}.parquet"
-    if not path.exists():
-        parts = sorted(influence_dir.glob("influence_*.parquet"))
-        if not parts:
-            return {}
-        path = max(parts, key=lambda p: p.stem)
-    df = pl.read_parquet(path)
+    """Load influence scores for a month (YYYY-MM), carrying the last ones forward.
+
+    When that month has no file the latest *earlier* month is used. Later months
+    are never read: their scores come from posts written after ``as_of_month``.
+    """
+    paths = [
+        p
+        for p in sorted(Path(influence_dir).glob("influence_*.parquet"))
+        if p.stem.removeprefix("influence_") <= as_of_month
+    ]
+    if not paths:
+        return {}
+    df = pl.read_parquet(paths[-1])
     return dict(zip(df["author_id"].to_list(), df["influence_score"].to_list()))

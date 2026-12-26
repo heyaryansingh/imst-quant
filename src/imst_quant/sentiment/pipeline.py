@@ -25,6 +25,7 @@ def silver_to_sentiment(
     Read silver posts, compute TextBlob polarity, aggregate daily per asset.
 
     Output: Parquet with columns date, asset_id, sentiment_index, post_count.
+    With ``date`` set, only that day's rows are replaced in an existing file.
     """
     silver_dir = Path(silver_dir)
     output_path = Path(output_path)
@@ -97,6 +98,11 @@ def silver_to_sentiment(
     if not results:
         return
     out_df = pl.DataFrame(results)
+    if date and output_path.exists():
+        # A single-day run refreshes that day and keeps the rest of the history.
+        kept = pl.read_parquet(output_path).filter(~pl.col("date").is_in(dates))
+        out_df = pl.concat([kept, out_df], how="diagonal_relaxed")
+    out_df = out_df.sort(["date", "asset_id"])
     output_path.parent.mkdir(parents=True, exist_ok=True)
     out_df.write_parquet(output_path, compression="zstd")
     logger.info("sentiment_written", path=str(output_path), rows=len(out_df))
