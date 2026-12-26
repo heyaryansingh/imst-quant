@@ -7618,20 +7618,25 @@ def cmd_quality_check(args: argparse.Namespace) -> int:
         print(f"Error: {args.layer} directory not found: {data_dir}")
         return 1
 
-    # Get files to check
+    # Layers are partitioned as <source>/date=YYYY-MM-DD/*.parquet
+    files = sorted(data_dir.rglob("*.parquet"))
     if args.date:
-        # Check specific date
-        date_str = args.date.replace("-", "")
-        pattern = f"*{date_str}*.parquet"
-    else:
-        # Check all files
-        pattern = "*.parquet"
-
-    files = list(data_dir.glob(pattern))
+        wanted = (args.date, args.date.replace("-", ""))
+        files = [
+            f for f in files if any(w in str(f.relative_to(data_dir)) for w in wanted)
+        ]
 
     if not files:
-        print(f"No files found matching pattern: {pattern}")
+        suffix = f" for {args.date}" if args.date else ""
+        print(f"No parquet files found under {data_dir}{suffix}")
         return 1
+
+    # Check a source's partitions together: gaps and duplicates span its files
+    datasets: dict = {}
+    for f in files:
+        rel = f.relative_to(data_dir)
+        parts = ["date=*" if part.startswith("date=") else part for part in rel.parts]
+        datasets.setdefault("/".join(parts), []).append(f)
 
     if not args.json:
         print(f"\n=== Data Quality Check: {args.layer.upper()} Layer ===\n")
@@ -7639,16 +7644,19 @@ def cmd_quality_check(args: argparse.Namespace) -> int:
 
     issues_found = []
 
-    for file in files:
+    for name, members in datasets.items():
         try:
-            df = pl.read_parquet(file)
+            df = pl.concat(
+                [pl.read_parquet(f, hive_partitioning=False) for f in members],
+                how="diagonal_relaxed",
+            )
             report = generate_quality_report(df)
             issues = [i["message"] for i in report["issues"]]
             is_valid = report["summary"]["errors"] == 0
 
             if not is_valid:
                 issues_found.append({
-                    "file": file.name,
+                    "file": name,
                     "issues": issues,
                 })
 
@@ -7657,15 +7665,15 @@ def cmd_quality_check(args: argparse.Namespace) -> int:
 
             # Print results
             status = "✓" if is_valid else "✗"
-            print(f"{status} {file.name}")
+            print(f"{status} {name}")
 
             for issue in issues:
                 print(f"  ⚠️  {issue}")
 
         except Exception as e:
-            print(f"✗ {file.name}: Error reading file - {e}")
+            print(f"✗ {name}: Error reading file - {e}")
             issues_found.append({
-                "file": file.name,
+                "file": name,
                 "issues": [f"Read error: {e}"],
             })
 

@@ -8,6 +8,7 @@ Functions:
     validate_ohlcv: Validate OHLCV price data integrity
     validate_returns: Check return data for outliers and issues
     check_missing_dates: Identify gaps in time series data
+    check_duplicate_rows: Find repeated asset/date rows
     detect_outliers: Statistical outlier detection
     generate_quality_report: Create comprehensive quality assessment
 
@@ -46,6 +47,18 @@ class QualityIssue:
     details: Optional[Dict[str, Any]] = None
 
 
+def find_asset_col(df: pl.DataFrame) -> Optional[str]:
+    """Return the column naming each row's asset, or None for a single series."""
+    return next((c for c in ("asset_id", "ticker", "symbol", "asset") if c in df.columns), None)
+
+
+def _nan_to_null(df: pl.DataFrame) -> pl.DataFrame:
+    """Polars orders NaN above every number, so it would pass or fail comparisons at random."""
+    return df.with_columns(
+        pl.col(c).fill_nan(None) for c, t in df.schema.items() if t.is_float()
+    )
+
+
 def validate_ohlcv(
     df: pl.DataFrame,
     open_col: str = "open",
@@ -61,8 +74,8 @@ def validate_ohlcv(
     - High >= Open/Close violations
     - Low <= Open/Close violations
     - Negative prices or volumes
+    - Missing (null or NaN) prices
     - Zero volume days
-    - Duplicate timestamps
 
     Args:
         df: DataFrame containing OHLCV data.
@@ -96,6 +109,18 @@ def validate_ohlcv(
             message=f"Missing required columns: {', '.join(missing_cols)}",
         ))
         return issues
+
+    df = _nan_to_null(df)
+
+    for col in required_cols:
+        missing = df[col].null_count()
+        if missing > 0:
+            issues.append(QualityIssue(
+                severity="error",
+                category="missing_data",
+                message=f"Missing values in {col}: {missing} rows",
+                affected_rows=missing,
+            ))
 
     # High >= Low check
     invalid_hl = df.filter(pl.col(high_col) < pl.col(low_col)).height
@@ -211,6 +236,7 @@ def validate_returns(
         ))
         return issues
 
+    df = _nan_to_null(df)
     returns = df[return_col].drop_nulls()
 
     # Check for extreme positive returns
@@ -221,7 +247,7 @@ def validate_returns(
             category="extreme_return",
             message=f"Extreme positive returns (>{max_daily_return:.0%}): {extreme_up.len()} rows",
             affected_rows=extreme_up.len(),
-            details={"max_value": float(extreme_up.max()) if extreme_up.max() else None},
+            details={"max_value": float(extreme_up.max())},
         ))
 
     # Check for extreme negative returns
@@ -232,7 +258,7 @@ def validate_returns(
             category="extreme_return",
             message=f"Extreme negative returns (<{min_daily_return:.0%}): {extreme_down.len()} rows",
             affected_rows=extreme_down.len(),
-            details={"min_value": float(extreme_down.min()) if extreme_down.min() else None},
+            details={"min_value": float(extreme_down.min())},
         ))
 
     # Check for null returns
@@ -246,7 +272,7 @@ def validate_returns(
         ))
 
     # Check for infinite values
-    inf_count = df.filter(pl.col(return_col).is_infinite()).height
+    inf_count = int(returns.cast(pl.Float64).is_infinite().sum())
     if inf_count > 0:
         issues.append(QualityIssue(
             severity="error",
@@ -295,34 +321,39 @@ def check_missing_dates(
         ))
         return issues
 
+    days = df[date_col]
+    if days.dtype == pl.String:
+        days = days.str.slice(0, 10).str.to_date("%Y-%m-%d", strict=False)
+    elif days.dtype.is_temporal():
+        days = days.cast(pl.Date)
+    else:
+        issues.append(QualityIssue(
+            severity="warning",
+            category="schema",
+            message=f"Column {date_col} does not hold dates ({days.dtype})",
+        ))
+        return issues
+    unreadable = days.null_count()
+    if unreadable > 0:
+        issues.append(QualityIssue(
+            severity="warning",
+            category="missing_data",
+            message=f"Missing or unreadable dates in {date_col}: {unreadable} rows",
+            affected_rows=unreadable,
+        ))
+    df = df.with_columns(days.alias(date_col))
+
     def find_gaps(sub_df: pl.DataFrame) -> List[Tuple[date, date]]:
-        """Find date gaps in a dataframe."""
-        dates = sub_df[date_col].unique().sort()
-        if dates.len() < 2:
-            return []
+        """Date pairs with two or more weekdays missing between them.
 
-        gaps = []
-        date_list = dates.to_list()
-
-        for i in range(1, len(date_list)):
-            prev_date = date_list[i - 1]
-            curr_date = date_list[i]
-
-            if isinstance(prev_date, str):
-                prev_date = date.fromisoformat(prev_date)
-            if isinstance(curr_date, str):
-                curr_date = date.fromisoformat(curr_date)
-
-            expected_next = prev_date + timedelta(days=1)
-
-            # Skip weekends
-            while expected_next.weekday() >= 5:  # Saturday=5, Sunday=6
-                expected_next = expected_next + timedelta(days=1)
-
-            if curr_date > expected_next + timedelta(days=2):  # Allow for holidays
-                gaps.append((prev_date, curr_date))
-
-        return gaps
+        A single missing weekday is taken for a market holiday.
+        """
+        dates = sub_df[date_col].drop_nulls().unique().sort().to_list()
+        return [
+            (prev, curr)
+            for prev, curr in zip(dates, dates[1:])
+            if np.busday_count(prev + timedelta(days=1), curr) >= 2
+        ]
 
     if asset_col and asset_col in df.columns:
         all_gaps: Dict[str, List[Tuple[date, date]]] = {}
@@ -356,11 +387,33 @@ def check_missing_dates(
     return issues
 
 
+def check_duplicate_rows(df: pl.DataFrame, key_cols: List[str]) -> List[QualityIssue]:
+    """Find rows repeating the key of an earlier row, such as two bars for one asset and day.
+
+    Args:
+        df: DataFrame to check.
+        key_cols: Columns that should identify a row.
+
+    Returns:
+        One error naming the number of surplus rows, or an empty list.
+    """
+    surplus = df.height - df.select(key_cols).n_unique() if df.height else 0
+    if surplus == 0:
+        return []
+    return [QualityIssue(
+        severity="error",
+        category="duplicate",
+        message=f"Duplicate rows for the same {' + '.join(key_cols)}: {surplus} rows",
+        affected_rows=surplus,
+    )]
+
+
 def detect_outliers(
     df: pl.DataFrame,
     columns: List[str],
     method: str = "iqr",
     threshold: float = 1.5,
+    asset_col: Optional[str] = None,
 ) -> List[QualityIssue]:
     """Detect statistical outliers in specified columns.
 
@@ -373,6 +426,8 @@ def detect_outliers(
         method: Detection method ('iqr' or 'zscore'). Defaults to 'iqr'.
         threshold: Sensitivity threshold. For IQR, multiplier for IQR
             (default 1.5). For Z-score, number of standard deviations.
+        asset_col: Judge each row against its own asset. Without it, assets
+            trading at different price levels look like outliers of each other.
 
     Returns:
         List of QualityIssue objects for any outliers detected.
@@ -383,37 +438,25 @@ def detect_outliers(
     """
     issues: List[QualityIssue] = []
 
+    df = _nan_to_null(df)
+
+    def stat(expr: pl.Expr) -> pl.Expr:
+        return expr.over(asset_col) if asset_col and asset_col in df.columns else expr
+
     for col in columns:
         if col not in df.columns:
             continue
 
-        series = df[col].drop_nulls()
-        if series.len() == 0:
-            continue
-
+        value = pl.col(col)
         if method == "iqr":
-            q1 = series.quantile(0.25)
-            q3 = series.quantile(0.75)
-            if q1 is None or q3 is None:
-                continue
-
-            iqr = q3 - q1
-            lower_bound = q1 - threshold * iqr
-            upper_bound = q3 + threshold * iqr
-
-            outliers = df.filter(
-                (pl.col(col) < lower_bound) | (pl.col(col) > upper_bound)
-            )
-
+            q1, q3 = stat(value.quantile(0.25)), stat(value.quantile(0.75))
+            margin = threshold * (q3 - q1)
+            is_outlier = (value < q1 - margin) | (value > q3 + margin)
         else:  # zscore
-            mean = series.mean()
-            std = series.std()
-            if mean is None or std is None or std == 0:
-                continue
+            std = stat(value.std())
+            is_outlier = (std > 0) & ((value - stat(value.mean())).abs() > threshold * std)
 
-            outliers = df.filter(
-                ((pl.col(col) - mean) / std).abs() > threshold
-            )
+        outliers = df.filter(is_outlier)
 
         if outliers.height > 0:
             pct = outliers.height / df.height * 100
@@ -446,7 +489,8 @@ def generate_quality_report(
     Args:
         df: DataFrame to assess.
         date_col: Column name for dates.
-        asset_col: Optional column for asset identifiers.
+        asset_col: Column for asset identifiers (default: asset_id, ticker, symbol
+            or asset, whichever is present).
         ohlcv_cols: Dict mapping OHLCV columns (keys: open, high, low, close, volume).
         return_col: Column name for return data.
 
@@ -464,12 +508,21 @@ def generate_quality_report(
         >>> print(f"Score: {report['quality_score']:.1%}")
     """
     all_issues: List[QualityIssue] = []
+    asset_col = asset_col or find_asset_col(df)
 
     # Run OHLCV validation if columns exist
+    has_ohlc = all(c in df.columns for c in ["open", "high", "low", "close"])
     if ohlcv_cols:
-        all_issues.extend(validate_ohlcv(df, **ohlcv_cols))
-    elif all(c in df.columns for c in ["open", "high", "low", "close"]):
+        all_issues.extend(validate_ohlcv(df, **{f"{k}_col": v for k, v in ohlcv_cols.items()}))
+    elif has_ohlc:
         all_issues.extend(validate_ohlcv(df))
+
+    # One row per asset and time. Tables without assets or prices, such as posts,
+    # legitimately hold many rows per day.
+    time_col = "timestamp" if "timestamp" in df.columns else date_col
+    if time_col in df.columns and (asset_col or has_ohlc or ohlcv_cols):
+        key = [c for c in ("exchange", asset_col, time_col) if c and c in df.columns]
+        all_issues.extend(check_duplicate_rows(df, key))
 
     # Run return validation
     if return_col in df.columns:
@@ -482,7 +535,7 @@ def generate_quality_report(
     # Detect outliers in numeric columns
     numeric_cols = [c for c in df.columns if df[c].dtype in [pl.Float64, pl.Float32, pl.Int64, pl.Int32]]
     if numeric_cols:
-        all_issues.extend(detect_outliers(df, numeric_cols[:10]))  # Limit to first 10
+        all_issues.extend(detect_outliers(df, numeric_cols[:10], asset_col=asset_col))  # Limit to first 10
 
     # Calculate quality score
     error_count = sum(1 for i in all_issues if i.severity == "error")
@@ -499,6 +552,10 @@ def generate_quality_report(
 
     if "price_integrity" in categories:
         recommendations.append("Review and clean OHLCV data - check for data provider issues")
+    if "missing_data" in categories:
+        recommendations.append("Fill or drop rows with missing values")
+    if "duplicate" in categories:
+        recommendations.append("Drop duplicate rows - they double-count returns and volume")
     if "extreme_return" in categories:
         recommendations.append("Investigate extreme returns - may indicate splits or data errors")
     if "missing_dates" in categories:
