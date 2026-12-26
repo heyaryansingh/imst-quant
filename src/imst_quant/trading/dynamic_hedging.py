@@ -327,10 +327,15 @@ class DynamicHedger:
             n = len(portfolio_returns)
             portfolio_weights = {k: 1.0 / n for k in portfolio_returns.keys()}
 
-        # Calculate portfolio returns
+        # Calculate portfolio returns. Dates where a held asset has no return stay
+        # NaN and are dropped later, rather than counting that asset as flat.
         portfolio_df = pd.DataFrame(portfolio_returns)
         weights_series = pd.Series(portfolio_weights)
-        portfolio_ret = (portfolio_df * weights_series).sum(axis=1)
+        weights_series = weights_series.reindex(portfolio_df.columns, fill_value=0.0)
+        held = weights_series.index[weights_series != 0]
+        portfolio_ret = (portfolio_df[held] * weights_series[held]).sum(
+            axis=1, skipna=False
+        )
 
         # Find best hedges for portfolio
         hedge_df = self.find_hedge_candidates(
@@ -342,10 +347,22 @@ class DynamicHedger:
         if hedge_df.empty:
             return {}
 
-        # Build hedge dict
-        hedges = {}
-        for _, row in hedge_df.iterrows():
-            hedges[row["instrument"]] = row["hedge_ratio"]
+        names = list(hedge_df["instrument"])
+        hedges = {names[0]: float(hedge_df["hedge_ratio"].iloc[0])}
+
+        if len(names) > 1:
+            # Each candidate's ratio is a complete hedge on its own, so holding all
+            # of them would hedge the same risk several times. Size them jointly.
+            legs = pd.DataFrame({name: hedge_candidates[name] for name in names})
+            aligned = pd.concat([portfolio_ret, legs], axis=1).dropna()
+            if len(aligned) >= 20:
+                y = aligned.iloc[:, 0].to_numpy()
+                X = aligned.iloc[:, 1:].to_numpy()
+                if self.config.hedge_ratio_method == "beta_adjusted":
+                    # Leave target_beta of exposure to the best instrument unhedged
+                    y = y - self.config.target_beta * X[:, 0]
+                ratios = np.linalg.lstsq(X - X.mean(axis=0), y - y.mean(), rcond=None)[0]
+                hedges = {name: float(h) for name, h in zip(names, ratios)}
 
         logger.info("portfolio_hedge_constructed", hedges=hedges)
         return hedges
@@ -377,9 +394,10 @@ class DynamicHedger:
         X = aligned.iloc[:, 1:].values  # Factor returns
 
         # Multiple linear regression: R_p = α + Σ(β_i * F_i) + ε
-        # Using normal equations: β = (X'X)^-1 X'y
+        # Demeaning both sides absorbs the intercept α, which would otherwise
+        # leak into the betas
         try:
-            betas = np.linalg.lstsq(X, y, rcond=None)[0]
+            betas = np.linalg.lstsq(X - X.mean(axis=0), y - y.mean(), rcond=None)[0]
 
             exposures = {}
             for i, factor_name in enumerate(factor_df.columns):
@@ -456,6 +474,17 @@ class DynamicHedger:
         """
         # Calculate optimal hedge ratio without transaction costs
         optimal = self.calculate_hedge_ratio(position_returns, hedge_returns)
+        if "error" in optimal:
+            # No usable estimate: keep the existing hedge instead of unwinding it
+            return {
+                "optimal_ratio": current_hedge_ratio,
+                "current_ratio": current_hedge_ratio,
+                "deviation": 0.0,
+                "deviation_pct": 0.0,
+                "should_rebalance": False,
+                "effectiveness": 0.0,
+                "error": optimal["error"],
+            }
         optimal_ratio = optimal["hedge_ratio"]
 
         # Calculate deviation from current ratio
