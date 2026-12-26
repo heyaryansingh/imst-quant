@@ -173,6 +173,9 @@ def analyze_execution_quality(
 ) -> ExecutionMetrics:
     """Analyze execution quality across multiple trades.
 
+    Orders that never filled lower the fill rate and count towards commission, but
+    have no execution price, so they are left out of every slippage figure.
+
     Args:
         trades: List of executed trades.
 
@@ -182,12 +185,22 @@ def analyze_execution_quality(
     if not trades:
         return ExecutionMetrics()
 
-    slippages = [calculate_slippage(t) for t in trades]
-
     # Aggregate metrics
     total_trades = len(trades)
-    fully_filled = sum(1 for s in slippages if s["fill_rate"] >= 0.999)
+    fully_filled = sum(
+        1 for t in trades
+        if t.quantity_ordered > 0 and t.quantity_filled / t.quantity_ordered >= 0.999
+    )
     fill_rate = fully_filled / total_trades
+    commission_cost = sum(t.commission for t in trades)
+
+    slippages = [
+        calculate_slippage(t) for t in trades if t.quantity_filled > 0 and t.fill_price > 0
+    ]
+    if not slippages:
+        return ExecutionMetrics(
+            total_trades=total_trades, fill_rate=fill_rate, commission_cost=commission_cost
+        )
 
     # Slippage statistics
     slippage_bps = [s["exec_slippage_bps"] for s in slippages]
@@ -196,7 +209,6 @@ def analyze_execution_quality(
 
     total_slippage_cost = sum(s["slippage_cost"] for s in slippages)
     implementation_shortfall = sum(s["shortfall_cost"] for s in slippages)
-    commission_cost = sum(s["commission"] for s in slippages)
 
     # Timing metrics (if timestamps available)
     fill_times = []

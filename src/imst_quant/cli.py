@@ -5693,6 +5693,21 @@ def cmd_execution(args: argparse.Namespace) -> int:
             trades_data["commission"] = trades_data["commission"].fillna(0.0)
         if "venue" in trades_data:
             trades_data["venue"] = trades_data["venue"].fillna("unknown")
+        # An order that never filled has a blank fill price or quantity
+        for col in ("fill_price", "quantity_filled"):
+            if col in trades_data:
+                trades_data[col] = trades_data[col].fillna(0.0)
+        if "side" in trades_data:
+            sides = trades_data["side"].astype(str).str.strip().str.lower()
+            unknown = sorted(set(sides) - {"buy", "sell"})
+            if unknown:
+                # Guessing a side flips the sign of that trade's slippage
+                print(f"Error: side must be buy or sell, got {', '.join(unknown)}")
+                return 1
+            trades_data["side"] = sides
+        else:
+            print("Error: Trade file needs a side column")
+            return 1
 
         # Convert to ExecutedTrade objects
         trades = []
@@ -5700,7 +5715,7 @@ def cmd_execution(args: argparse.Namespace) -> int:
             trade = ExecutedTrade(
                 trade_id=str(row.get("trade_id", "")),
                 symbol=str(row.get("symbol", "")),
-                side=OrderSide.BUY if str(row.get("side", "")).lower() == "buy" else OrderSide.SELL,
+                side=OrderSide.BUY if row["side"] == "buy" else OrderSide.SELL,
                 order_type=OrderType.MARKET,
                 decision_price=float(row.get("decision_price", row.get("order_price", 0))),
                 order_price=float(row.get("order_price", 0)),
