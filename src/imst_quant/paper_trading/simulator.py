@@ -25,7 +25,8 @@ Note:
     market impact that this simulator does not fully model.
 """
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Dict, List, Optional
@@ -64,6 +65,7 @@ class Order:
         status: Current order status.
         fill_time: UTC time when order was filled (if applicable).
         order_id: Unique identifier for the order.
+        reject_reason: Why the order was rejected (empty if it was filled).
     """
 
     symbol: str
@@ -74,6 +76,7 @@ class Order:
     status: OrderStatus = OrderStatus.PENDING
     fill_time: Optional[datetime] = None
     order_id: str = ""
+    reject_reason: str = ""
 
     def __post_init__(self) -> None:
         """Generate order ID if not provided."""
@@ -107,7 +110,9 @@ class SimulatorConfig:
         commission_per_share: Commission charged per share traded.
         min_commission: Minimum commission per order.
         allow_short_selling: Whether to allow short positions.
-        max_position_value: Maximum value for a single position (optional).
+        max_position_value: Maximum absolute value for a single position
+            (optional). Orders that would grow a position past it are rejected;
+            orders that shrink one always go through.
     """
 
     slippage_bps: float = 10.0
@@ -197,6 +202,7 @@ class PaperTradingSimulator:
         quantity: int,
         side: str,
         current_price: float,
+        timestamp: Optional[datetime] = None,
     ) -> Order:
         """Submit a paper trading order.
 
@@ -205,35 +211,62 @@ class PaperTradingSimulator:
             quantity: Number of shares (positive integer).
             side: "buy" or "sell".
             current_price: Current market price for fill simulation.
+            timestamp: Order time, for replaying past orders (default: now, UTC).
 
         Returns:
             Order object with fill status.
 
         Raises:
-            ValueError: If quantity is not positive or side is invalid.
+            ValueError: If quantity or price is not positive, or side is invalid.
         """
-        if quantity <= 0:
+        if not quantity > 0:
             raise ValueError(f"Quantity must be positive, got {quantity}")
+        if not (math.isfinite(current_price) and current_price > 0):
+            # NaN passes every cash comparison and would poison the balance
+            raise ValueError(f"Price must be positive and finite, got {current_price}")
 
         order_side = OrderSide(side.lower())
         fill_price = self._calculate_fill_price(current_price, order_side)
         commission = self._calculate_commission(quantity)
         order_value = fill_price * quantity
 
-        now = datetime.now(timezone.utc)
+        now = timestamp or datetime.now(timezone.utc)
         order = Order(
             symbol=symbol,
             quantity=quantity,
             side=order_side,
             price=fill_price,
             timestamp=now,
+            # Sequence number keeps same-second orders in one symbol distinct
+            order_id=f"{symbol}-{now.timestamp():.0f}-{len(self.orders) + 1}",
         )
+
+        # Check the position limit
+        held = self.positions.get(symbol, Position(symbol)).quantity
+        resulting = held + (quantity if order_side == OrderSide.BUY else -quantity)
+        limit = self.config.max_position_value
+        if (
+            limit is not None
+            and abs(resulting) > abs(held)
+            and abs(resulting) * fill_price > limit
+        ):
+            order.status = OrderStatus.REJECTED
+            order.reject_reason = "position_limit"
+            logger.warning(
+                "order_rejected_position_limit",
+                symbol=symbol,
+                position_value=abs(resulting) * fill_price,
+                limit=limit,
+            )
+            self.orders.append(order)
+            return order
 
         # Check if we have enough cash for buy orders
         if order_side == OrderSide.BUY:
             total_cost = order_value + commission
             if total_cost > self.cash:
                 order.status = OrderStatus.REJECTED
+                order.reject_reason = "insufficient_cash"
                 logger.warning(
                     "order_rejected_insufficient_cash",
                     symbol=symbol,
@@ -245,14 +278,14 @@ class PaperTradingSimulator:
 
         # Check short selling rules
         if order_side == OrderSide.SELL:
-            current_qty = self.positions.get(symbol, Position(symbol)).quantity
-            if current_qty < quantity and not self.config.allow_short_selling:
+            if held < quantity and not self.config.allow_short_selling:
                 order.status = OrderStatus.REJECTED
+                order.reject_reason = "short_selling_disabled"
                 logger.warning(
                     "order_rejected_no_short_selling",
                     symbol=symbol,
                     requested=quantity,
-                    held=current_qty,
+                    held=held,
                 )
                 self.orders.append(order)
                 return order
@@ -281,7 +314,7 @@ class PaperTradingSimulator:
             commission: Commission charged for the trade.
         """
         order.status = OrderStatus.FILLED
-        order.fill_time = datetime.now(timezone.utc)
+        order.fill_time = order.timestamp
 
         if order.symbol not in self.positions:
             self.positions[order.symbol] = Position(symbol=order.symbol)
@@ -378,7 +411,8 @@ class PaperTradingSimulator:
 
         Args:
             current_prices: Dictionary mapping symbols to current prices.
-                Required to calculate unrealized P&L and market value.
+                Positions without a price are carried at average cost and
+                listed in ``unpriced_symbols``.
 
         Returns:
             Dictionary containing:
@@ -389,18 +423,25 @@ class PaperTradingSimulator:
                 - total_unrealized_pnl: Sum of all unrealized P&L
                 - total_pnl: Realized + unrealized P&L
                 - return_pct: Percentage return on initial capital
+                - unpriced_symbols: Open positions valued at cost
         """
         current_prices = current_prices or {}
 
         positions_value = 0.0
         total_realized_pnl = 0.0
         total_unrealized_pnl = 0.0
+        unpriced_symbols = []
 
         for symbol, position in self.positions.items():
             total_realized_pnl += position.realized_pnl
 
-            if position.quantity != 0 and symbol in current_prices:
-                market_value = position.quantity * current_prices[symbol]
+            if position.quantity != 0:
+                # Skipping an unpriced position would drop its whole value from
+                # equity while the cash spent on it stays gone
+                if symbol not in current_prices:
+                    unpriced_symbols.append(symbol)
+                price = current_prices.get(symbol, position.avg_cost)
+                market_value = position.quantity * price
                 positions_value += market_value
 
                 cost_basis = position.quantity * position.avg_cost
@@ -423,6 +464,7 @@ class PaperTradingSimulator:
             "filled_orders": len(
                 [o for o in self.orders if o.status == OrderStatus.FILLED]
             ),
+            "unpriced_symbols": unpriced_symbols,
         }
 
     def get_trade_history(self) -> List[Dict]:
@@ -439,6 +481,7 @@ class PaperTradingSimulator:
                 "quantity": o.quantity,
                 "price": o.price,
                 "status": o.status.value,
+                "reject_reason": o.reject_reason,
                 "timestamp": o.timestamp.isoformat(),
                 "fill_time": o.fill_time.isoformat() if o.fill_time else None,
             }
