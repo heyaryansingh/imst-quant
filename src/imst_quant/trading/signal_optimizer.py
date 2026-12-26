@@ -2,8 +2,8 @@
 
 This module provides tools for optimizing trading signal parameters through:
 - Grid search and random search optimization
-- Bayesian optimization for expensive evaluations
-- Walk-forward optimization for robustness testing
+- Walk-forward optimization: pick on train data, score on test data
+- Per-regime optimization
 - Multi-objective optimization (return vs risk)
 
 Example:
@@ -12,12 +12,15 @@ Example:
     >>> best_params = optimizer.optimize_grid({'window': [10, 20, 30]})
 """
 
-from typing import Dict, List, Callable, Tuple, Optional, Any
+import math
+import os
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
 import numpy as np
 import pandas as pd
-from datetime import datetime
-from concurrent.futures import ProcessPoolExecutor, as_completed
 
 
 @dataclass
@@ -38,13 +41,25 @@ class OptimizationResult:
     method: str
 
 
+def _best(results: List[Dict[str, Any]], key: str = 'score') -> Dict[str, Any]:
+    """Highest-scoring result. A NaN score (e.g. no trades) never wins."""
+    valid = [r for r in results if not math.isnan(r[key])]
+    if not valid:
+        raise ValueError(
+            "no parameter combination produced a score"
+            if results else "no parameter combinations to test"
+        )
+    return max(valid, key=lambda r: r[key])
+
+
 class SignalOptimizer:
     """Optimize trading signal parameters for maximum performance.
 
     Args:
-        backtest_func: Function that takes params dict and returns performance score
+        backtest_func: Function that takes params dict and returns performance score.
+            For optimize_walk_forward it is called as backtest_func(params, data).
         metric: Optimization metric ('sharpe', 'return', 'profit_factor')
-        n_jobs: Number of parallel jobs (-1 for all cores)
+        n_jobs: Number of parallel jobs for grid search (-1 for all cores)
 
     Example:
         >>> def backtest(params):
@@ -63,9 +78,12 @@ class SignalOptimizer:
         metric: str = 'sharpe',
         n_jobs: int = 1
     ):
+        if n_jobs != -1 and n_jobs < 1:
+            raise ValueError(f"n_jobs must be -1 or at least 1, got {n_jobs}")
         self.backtest_func = backtest_func
         self.metric = metric
-        self.n_jobs = n_jobs
+        # Windows cannot wait on more than 61 worker processes
+        self.n_jobs = min(os.cpu_count() or 1, 61) if n_jobs == -1 else n_jobs
 
     def optimize_grid(
         self,
@@ -109,21 +127,16 @@ class SignalOptimizer:
         else:
             # Parallel execution
             with ProcessPoolExecutor(max_workers=self.n_jobs) as executor:
-                futures = {
-                    executor.submit(self.backtest_func, params): params
-                    for params in param_combinations
-                }
-
-                for i, future in enumerate(as_completed(futures)):
-                    params = futures[future]
-                    score = future.result()
+                # map keeps grid order, so ties resolve the same way on every run
+                scores = executor.map(self.backtest_func, param_combinations)
+                for i, (params, score) in enumerate(zip(param_combinations, scores)):
                     all_results.append({'params': params, 'score': score})
 
                     if verbose and (i + 1) % 10 == 0:
                         print(f"Progress: {i + 1}/{len(param_combinations)}")
 
         # Find best result
-        best_result = max(all_results, key=lambda x: x['score'])
+        best_result = _best(all_results)
 
         optimization_time = (datetime.now() - start_time).total_seconds()
 
@@ -139,14 +152,17 @@ class SignalOptimizer:
         self,
         param_distributions: Dict[str, Tuple[float, float]],
         n_iterations: int = 100,
-        verbose: bool = True
+        verbose: bool = True,
+        seed: Optional[int] = None
     ) -> OptimizationResult:
         """Optimize parameters using random search.
 
         Args:
-            param_distributions: Dict of param names to (min, max) tuples
+            param_distributions: Dict of param names to (min, max) tuples. Two
+                integers give whole numbers, both ends included; otherwise floats.
             n_iterations: Number of random samples to evaluate
             verbose: Whether to print progress
+            seed: Seed for a repeatable search
 
         Returns:
             OptimizationResult with best parameters
@@ -163,11 +179,16 @@ class SignalOptimizer:
             print(f"Testing {n_iterations} random parameter combinations...")
 
         all_results = []
+        rng = np.random.default_rng(seed)
 
         for i in range(n_iterations):
             # Sample random parameters
             params = {
-                name: np.random.uniform(low, high)
+                name: (
+                    int(rng.integers(low, high, endpoint=True))
+                    if isinstance(low, int) and isinstance(high, int)
+                    else float(rng.uniform(low, high))
+                )
                 for name, (low, high) in param_distributions.items()
             }
 
@@ -179,7 +200,7 @@ class SignalOptimizer:
                 print(f"Progress: {i + 1}/{n_iterations}")
 
         # Find best result
-        best_result = max(all_results, key=lambda x: x['score'])
+        best_result = _best(all_results)
 
         optimization_time = (datetime.now() - start_time).total_seconds()
 
@@ -199,13 +220,19 @@ class SignalOptimizer:
     ) -> OptimizationResult:
         """Optimize using walk-forward analysis for robustness.
 
+        In each split the parameters scoring best on the train data are scored
+        once on the test data they were not chosen on.
+
         Args:
             param_grid: Parameter grid to search
-            data_splits: List of (train, test) data splits
+            data_splits: List of (train, test) data splits, oldest first
             verbose: Whether to print progress
 
         Returns:
-            OptimizationResult with parameters performing best across all splits
+            OptimizationResult whose best_score is the mean test score, i.e. what
+            the selection procedure earned out of sample, and whose best_params
+            are the choice of the latest split. all_results has one entry per
+            split with params, train_score and score (test).
 
         Example:
             >>> splits = [(train1, test1), (train2, test2), (train3, test3)]
@@ -219,41 +246,27 @@ class SignalOptimizer:
             print(f"Walk-forward testing {len(param_combinations)} combinations "
                   f"across {len(data_splits)} splits...")
 
+        if not data_splits:
+            raise ValueError("data_splits must not be empty")
+
         all_results = []
 
-        for params in param_combinations:
-            # Test on each split
-            split_scores = []
-
-            for train_data, test_data in data_splits:
-                # Optimize on train, evaluate on test
-                # (Simplified - actual implementation would retrain)
-                score = self.backtest_func(params)
-                split_scores.append(score)
-
-            # Average performance across splits
-            avg_score = np.mean(split_scores)
-            score_std = np.std(split_scores)
-
+        for train_data, test_data in data_splits:
+            chosen = _best([
+                {'params': params, 'score': self.backtest_func(params, train_data)}
+                for params in param_combinations
+            ])
             all_results.append({
-                'params': params,
-                'score': avg_score,
-                'score_std': score_std,
-                'split_scores': split_scores
+                'params': chosen['params'],
+                'train_score': chosen['score'],
+                'score': self.backtest_func(chosen['params'], test_data),
             })
-
-        # Find best result (highest average score with low variance)
-        # Penalize high variance
-        best_result = max(
-            all_results,
-            key=lambda x: x['score'] - 0.5 * x['score_std']
-        )
 
         optimization_time = (datetime.now() - start_time).total_seconds()
 
         return OptimizationResult(
-            best_params=best_result['params'],
-            best_score=best_result['score'],
+            best_params=all_results[-1]['params'],
+            best_score=float(np.mean([r['score'] for r in all_results])),
             all_results=all_results,
             optimization_time=optimization_time,
             method='walk_forward'
@@ -275,7 +288,7 @@ class SignalOptimizer:
             verbose: Whether to print progress
 
         Returns:
-            OptimizationResult with Pareto-optimal parameters
+            OptimizationResult with the best weighted-sum parameters
 
         Example:
             >>> def return_objective(params):
@@ -292,6 +305,10 @@ class SignalOptimizer:
 
         if weights is None:
             weights = [1.0 / len(objectives)] * len(objectives)
+        elif len(weights) != len(objectives):
+            raise ValueError(
+                f"got {len(weights)} weights for {len(objectives)} objectives"
+            )
 
         param_combinations = self._generate_param_combinations(param_grid)
 
@@ -317,7 +334,7 @@ class SignalOptimizer:
             })
 
         # Find best result
-        best_result = max(all_results, key=lambda x: x['score'])
+        best_result = _best(all_results)
 
         optimization_time = (datetime.now() - start_time).total_seconds()
 
@@ -350,7 +367,7 @@ class AdaptiveSignalOptimizer:
     """Adaptive optimizer that adjusts parameters based on market regime.
 
     Args:
-        backtest_func: Backtest function
+        backtest_func: Function called as backtest_func(params, data)
         regime_detector: Function that classifies market regime
         param_grids: Dict mapping regime to parameter grid
 
@@ -381,25 +398,46 @@ class AdaptiveSignalOptimizer:
     def optimize_by_regime(
         self,
         data: pd.DataFrame,
-        verbose: bool = True
+        verbose: bool = True,
+        block_size: int = 60
     ) -> Dict[str, OptimizationResult]:
         """Optimize parameters separately for each market regime.
 
+        The data is cut into consecutive blocks, each classified by the regime
+        detector. A regime's parameters are scored by their mean over its blocks.
+
         Args:
-            data: Market data
+            data: Market data in time order
             verbose: Whether to print progress
+            block_size: Rows per block; a shorter remainder at the start is dropped
 
         Returns:
-            Dict mapping regime to OptimizationResult
+            Dict mapping regime to OptimizationResult, without regimes that never
+            occur in the data
         """
+        if not 1 <= block_size <= len(data):
+            raise ValueError(f"block_size must be between 1 and {len(data)}, got {block_size}")
+        blocks: Dict[str, List[pd.DataFrame]] = {}
+        for start in range(len(data) % block_size, len(data), block_size):
+            block = data.iloc[start:start + block_size]
+            blocks.setdefault(self.regime_detector(block), []).append(block)
+
         results = {}
 
         for regime, param_grid in self.param_grids.items():
+            if regime not in blocks:
+                if verbose:
+                    print(f"\nSkipping {regime} regime: not present in the data")
+                continue
             if verbose:
-                print(f"\nOptimizing for {regime} regime...")
+                print(f"\nOptimizing for {regime} regime ({len(blocks[regime])} blocks)...")
 
             # Create optimizer for this regime
-            optimizer = SignalOptimizer(self.backtest_func)
+            optimizer = SignalOptimizer(
+                lambda params, regime_blocks=blocks[regime]: float(
+                    np.mean([self.backtest_func(params, b) for b in regime_blocks])
+                )
+            )
 
             # Run optimization
             result = optimizer.optimize_grid(param_grid, verbose=verbose)
