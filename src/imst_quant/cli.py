@@ -3569,10 +3569,15 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     if args.market or ingest_all:
         print("Ingesting equity market data...")
         try:
+            from imst_quant.features.builder import RELATED_STOCKS
             from imst_quant.ingestion.market import ingest_equity_ohlcv
 
+            # The related_return_* features need the peers' prices as well.
+            peers = [
+                r for t in settings.market.equity_tickers for r in RELATED_STOCKS.get(t, [])
+            ]
             df = ingest_equity_ohlcv(
-                settings.market.equity_tickers,
+                list(dict.fromkeys([*settings.market.equity_tickers, *peers])),
                 start_date,
                 end_date,
                 raw_dir,
@@ -3657,12 +3662,16 @@ def cmd_process(args: argparse.Namespace) -> int:
             from imst_quant.features import build_daily_features
 
             output_path = gold_dir / "features.parquet"
-            build_daily_features(
+            features = build_daily_features(
                 bronze_dir,
                 sentiment_path,
                 output_path,
+                assets=settings.market.equity_tickers,
             )
-            print(f"  Features written to {output_path}")
+            if features.is_empty():
+                print("  Warning: no bronze market data, features not written")
+            else:
+                print(f"  {len(features)} feature rows written to {output_path}")
         except Exception as e:
             logger.error("build_features_failed", error=str(e))
             print(f"Warning: Feature building failed: {e}")

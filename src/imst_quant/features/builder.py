@@ -17,22 +17,29 @@ RELATED_STOCKS = {
 }
 
 
-def _load_market(bronze_dir: Path, asset: str, start: str, end: str) -> pl.DataFrame:
-    market_dir = bronze_dir / "market"
-    if not market_dir.exists():
-        return pl.DataFrame()
+def _load_closes(bronze_dir: Path) -> pl.DataFrame:
+    """Load every usable close in the bronze market layer: ticker, date, close."""
     dfs = []
-    for p in market_dir.glob("date=*/data.parquet"):
-        d = p.parent.name.replace("date=", "")
-        if start <= d <= end:
-            df = pl.read_parquet(p)
-            if "ticker" in df.columns:
-                df = df.filter(pl.col("ticker") == asset)
-            elif "symbol" in df.columns:
-                df = df.filter(pl.col("symbol").str.contains(asset))
-            if len(df) > 0:
-                dfs.append(df)
-    return pl.concat(dfs) if dfs else pl.DataFrame()
+    for p in sorted((bronze_dir / "market").glob("date=*/data.parquet")):
+        df = pl.read_parquet(p)
+        ticker = next((c for c in ("ticker", "symbol") if c in df.columns), None)
+        if ticker is None or "close" not in df.columns:
+            continue
+        dfs.append(
+            df.select(
+                pl.col(ticker).cast(pl.Utf8).alias("ticker"),
+                pl.lit(p.parent.name.replace("date=", "")).alias("date"),
+                pl.col("close").cast(pl.Float64),
+            )
+        )
+    if not dfs:
+        return pl.DataFrame(schema={"ticker": pl.Utf8, "date": pl.Utf8, "close": pl.Float64})
+    return (
+        pl.concat(dfs)
+        .filter(pl.col("close").is_finite() & (pl.col("close") > 0))
+        .unique(["ticker", "date"], keep="last")
+        .sort(["ticker", "date"])
+    )
 
 
 def _returns_and_vol(df: pl.DataFrame) -> tuple:
@@ -58,14 +65,15 @@ def _returns_and_vol(df: pl.DataFrame) -> tuple:
     return ret_1d, ret_5d, vol
 
 
-def _load_sentiment(sentiment_path: Path, asset: str, as_of_date: str) -> Dict:
-    if not sentiment_path.exists():
-        return {"sentiment_index": 0.0, "post_count": 0}
-    df = pl.read_parquet(sentiment_path)
-    df = df.filter((pl.col("asset_id") == asset) & (pl.col("date") <= as_of_date))
+def _load_sentiment(sentiment: pl.DataFrame | None, asset: str, before: str) -> Dict:
+    """Latest daily sentiment for ``asset`` from a day that ended before ``before``."""
+    neutral = {"sentiment_index": 0.0, "post_count": 0}
+    if sentiment is None:
+        return neutral
+    df = sentiment.filter((pl.col("asset_id") == asset) & (pl.col("date") < before))
     if len(df) == 0:
-        return {"sentiment_index": 0.0, "post_count": 0}
-    row = df.sort("date").tail(1).to_dicts()[0]
+        return neutral
+    row = df.sort("date").row(-1, named=True)
     return {
         "sentiment_index": row.get("sentiment_index", 0.0),
         "post_count": row.get("post_count", 0),
@@ -80,37 +88,64 @@ def build_daily_features(
     start_date: str | None = None,
     end_date: str | None = None,
 ) -> pl.DataFrame:
-    """Build gold feature vectors with T-1 price, sentiment before date."""
+    """Build gold feature vectors using only data from before each row's date.
+
+    There is one row per trading day of each asset, plus one for the day after
+    its last bar (the row a live forecast is made from). Weekends and holidays
+    get no row: they would repeat the previous return and count it again in
+    every downstream metric. A row needs two earlier closes, so that its
+    ``return_1d`` is a real return.
+
+    Args:
+        bronze_dir: Bronze layer containing market/date=*/data.parquet.
+        sentiment_path: Daily sentiment aggregates parquet (optional file).
+        output_path: Where to write the features parquet.
+        assets: Tickers to build rows for.
+        start_date: First row date, YYYY-MM-DD (default: all history).
+        end_date: Last row date, YYYY-MM-DD (default: day after the last bar).
+
+    Returns:
+        The features written, or an empty DataFrame if there is no market data.
+    """
     bronze_dir = Path(bronze_dir)
     sentiment_path = Path(sentiment_path)
     output_path = Path(output_path)
     assets = assets or ["AAPL", "JNJ", "JPM", "XOM"]
 
+    closes = {
+        key[0]: df for key, df in _load_closes(bronze_dir).partition_by("ticker", as_dict=True).items()
+    }
+    sentiment = pl.read_parquet(sentiment_path) if sentiment_path.exists() else None
+
+    def history(ticker: str, d: str) -> pl.DataFrame:
+        """Closes from the 35 calendar days before ``d``, excluding ``d``."""
+        since = (date.fromisoformat(d) - timedelta(days=35)).isoformat()
+        return closes[ticker].filter((pl.col("date") >= since) & (pl.col("date") < d))
+
     rows = []
-    end = end_date or "2099-12-31"
-    start = start_date or "2020-01-01"
-
     for asset in assets:
-        for d in _date_range(start, end):
-            prev = (date.fromisoformat(d) - timedelta(days=1)).isoformat()
-            window_start = (date.fromisoformat(d) - timedelta(days=35)).isoformat()
+        if asset not in closes:
+            logger.warning("features_no_market_data", asset=asset)
+            continue
+        bar_dates = closes[asset]["date"].to_list()
+        next_day = (date.fromisoformat(bar_dates[-1]) + timedelta(days=1)).isoformat()
+        related = RELATED_STOCKS.get(asset, [])[:3]
+        missing = [r for r in related if r not in closes]
+        if missing:
+            logger.warning("features_related_missing", asset=asset, missing=missing)
 
-            market = _load_market(bronze_dir, asset, window_start, prev)
+        for d in [*bar_dates, next_day]:
+            if (start_date and d < start_date) or (end_date and d > end_date):
+                continue
+            market = history(asset, d)
+            if len(market) < 2:
+                continue
             ret_1d, ret_5d, vol_30d = _returns_and_vol(market)
-
-            related = RELATED_STOCKS.get(asset, [])[:3]
-            rel_1, rel_2, rel_3 = 0.0, 0.0, 0.0
-            for i, r in enumerate(related):
-                rm = _load_market(bronze_dir, r, prev, prev)
-                r1, _, _ = _returns_and_vol(rm)
-                if i == 0:
-                    rel_1 = r1
-                elif i == 1:
-                    rel_2 = r1
-                else:
-                    rel_3 = r1
-
-            sent = _load_sentiment(sentiment_path, asset, d)
+            related_returns = [
+                _returns_and_vol(history(r, d))[0] if r in closes else 0.0 for r in related
+            ]
+            related_returns += [0.0] * (3 - len(related_returns))
+            sent = _load_sentiment(sentiment, asset, d)
 
             rows.append({
                 "date": d,
@@ -118,9 +153,9 @@ def build_daily_features(
                 "return_1d": ret_1d,
                 "return_5d": ret_5d,
                 "volatility_30d": vol_30d,
-                "related_return_1": rel_1,
-                "related_return_2": rel_2,
-                "related_return_3": rel_3,
+                "related_return_1": related_returns[0],
+                "related_return_2": related_returns[1],
+                "related_return_3": related_returns[2],
                 "sentiment_index": sent["sentiment_index"],
                 "post_count": sent["post_count"],
             })
@@ -133,17 +168,6 @@ def build_daily_features(
     df.write_parquet(output_path)
     logger.info("features_written", path=str(output_path), rows=len(df))
     return df
-
-
-def _date_range(start: str, end: str, limit: int = 1000) -> List[str]:
-    s = date.fromisoformat(start)
-    e = date.fromisoformat(end)
-    out = []
-    d = s
-    while d <= e and len(out) < limit:
-        out.append(d.isoformat())
-        d += timedelta(days=1)
-    return out
 
 
 class FeatureBuilder:
