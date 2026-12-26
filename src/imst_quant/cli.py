@@ -127,9 +127,10 @@ Examples:
     )
     backtest_parser.add_argument(
         "--model",
-        choices=["lstm", "cnn", "transformer", "lightgbm"],
+        choices=["lstm", "cnn", "transformer", "lightgbm", "ensemble"],
         default="lstm",
-        help="Model type (default: lstm)",
+        help="Model type (default: lstm). 'ensemble' averages the forecasts saved "
+             "by earlier runs of the other models",
     )
     backtest_parser.add_argument(
         "--epochs", type=int, default=20, help="Training epochs (default: 20)"
@@ -238,6 +239,15 @@ Examples:
     )
     report_parser.add_argument(
         "--features", help="Path to features file for backtest"
+    )
+    report_parser.add_argument(
+        "--predictions",
+        help="Forecasts to trade, as saved by 'imst backtest' (date, asset_id, prob_up). "
+             "Default: report an equal-weight buy and hold",
+    )
+    report_parser.add_argument(
+        "--transaction-cost", type=float, default=0.001,
+        help="Cost per unit traded (default: 0.001)",
     )
     report_parser.add_argument(
         "--strategy", default="default", help="Strategy name for report"
@@ -3787,7 +3797,28 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         "lightgbm_model.txt" if args.model == "lightgbm" else f"{args.model}_model.pt"
     )
 
-    if not args.backtest_only:
+    if args.model == "ensemble":
+        if args.train_only:
+            print("Error: the ensemble has no model of its own to train")
+            return 1
+        from imst_quant.models.out_of_sample import average_predictions
+
+        members = [
+            p
+            for m in ("lstm", "cnn", "transformer", "lightgbm")
+            if (p := gold_dir / f"{m}_predictions.parquet").exists()
+        ]
+        if len(members) < 2:
+            print(f"Error: The ensemble needs saved forecasts from two models, found {len(members)}")
+            print("Run 'imst backtest --model <name>' for each member first.")
+            return 1
+        combined = average_predictions(members)
+        if combined.is_empty():
+            print("Error: The saved forecasts have no dates in common")
+            return 1
+        combined.write_parquet(predictions_path)
+        print(f"Ensemble of {', '.join(p.stem.removesuffix('_predictions') for p in members)}")
+    elif not args.backtest_only:
         print(f"Training {args.model.upper()} forecaster...")
         try:
             if args.train_only:
@@ -4235,7 +4266,11 @@ def cmd_report(args: argparse.Namespace) -> int:
     import polars as pl
 
     from imst_quant.config.settings import Settings
-    from imst_quant.trading.backtest import run_backtest
+    from imst_quant.trading.backtest import (
+        backtest_positions,
+        daily_returns,
+        summarize_positions,
+    )
     from imst_quant.trading.report import (
         export_csv,
         export_html,
@@ -4255,22 +4290,41 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     print(f"Running backtest on {features_path}...")
 
-    # Run backtest
-    backtest_results = run_backtest(features_path, transaction_cost=0.001)
-
-    # Load data for additional metrics
     df = pl.read_parquet(features_path)
-    if "return_1d" in df.columns:
-        returns = df["return_1d"].drop_nulls()
-        risk_metrics = calculate_all_metrics(returns)
-        backtest_results.update(risk_metrics)
+    missing = [c for c in ("date", "asset_id", "return_1d") if c not in df.columns]
+    if missing:
+        print(f"Error: Features file is missing columns: {', '.join(missing)}")
+        return 1
 
-    # Generate report
+    if args.predictions:
+        if not Path(args.predictions).exists():
+            print(f"Error: Predictions file not found at {args.predictions}")
+            return 1
+        predictions = pl.read_parquet(args.predictions)
+        missing = [c for c in ("date", "asset_id", "prob_up") if c not in predictions.columns]
+        if missing:
+            print(f"Error: Predictions file is missing columns: {', '.join(missing)}")
+            return 1
+        description = f"Long/short on forecasts from {Path(args.predictions).name}"
+    else:
+        predictions = df.select("date", "asset_id", pl.lit(1.0).alias("prob_up"))
+        description = "Equal-weight buy and hold (no forecasts given)"
+    print(f"  {description}")
+
+    positions = backtest_positions(df, predictions, args.transaction_cost)
+    if positions.is_empty():
+        print("Error: No forecast has a following return to trade")
+        return 1
+    returns = daily_returns(positions)
+    # Every figure describes the strategy's own daily returns, not the assets'.
+    backtest_results = {**calculate_all_metrics(returns), **summarize_positions(positions)}
+
     report = generate_report(
         backtest_results,
         strategy_name=args.strategy,
-        parameters={"transaction_cost": 0.001},
-        daily_pnl=returns if "return_1d" in df.columns else None,
+        description=description,
+        parameters={"transaction_cost": args.transaction_cost},
+        daily_pnl=returns,
     )
 
     # Determine output path

@@ -81,3 +81,15 @@ def out_of_sample_predictions(
     return pl.DataFrame(keys).with_columns(
         pl.Series("prob_up", probs[:, 1].numpy().astype(np.float64))
     )
+
+
+def average_predictions(paths: list[Path]) -> pl.DataFrame:
+    """Average prob_up over forecast files, on the dates and assets all of them cover."""
+    return (
+        pl.concat([pl.read_parquet(p).select("date", "asset_id", "prob_up") for p in paths])
+        .group_by("date", "asset_id")
+        .agg(pl.col("prob_up").mean(), pl.len().alias("_n"))
+        .filter(pl.col("_n") == len(paths))
+        .drop("_n")
+        .sort("asset_id", "date")
+    )
