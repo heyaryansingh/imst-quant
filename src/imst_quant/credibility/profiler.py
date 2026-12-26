@@ -1,9 +1,10 @@
 """Author profiles and bot probability (CRED-01, CRED-02)."""
 
+import math
 import re
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 
 import polars as pl
 
@@ -26,7 +27,6 @@ class AuthorProfile:
 
 
 def _entropy(counts) -> float:
-    import math
     s = sum(counts)
     if s <= 0:
         return 0.0
@@ -45,13 +45,11 @@ class AuthorProfiler:
 
         total = len(author_posts)
 
+        # UTC, so scores do not depend on the machine's time zone.
+        times = []
         if "created_utc" in author_posts.columns:
-            hours = [
-                datetime.fromtimestamp(t).hour
-                for t in author_posts["created_utc"].to_list()
-            ]
-        else:
-            hours = [12] * total
+            times = [t for t in author_posts["created_utc"].to_list() if t is not None and t == t]
+        hours = [datetime.fromtimestamp(t, timezone.utc).hour for t in times]
 
         hour_counts = [0] * 24
         for h in hours:
@@ -89,11 +87,12 @@ class AuthorProfiler:
             link_ratio=link_ratio,
             avg_length=avg_len,
             cashtag_density=cashtag_density,
+            timed_posts=len(times),
         )
         credibility = max(0.0, 1.0 - bot_prob)
 
-        lookback = 90
-        avg_posts_per_day = total / lookback
+        active_days = (max(times) - min(times)) / 86400 if times else 0.0
+        avg_posts_per_day = total / max(active_days, 1.0)
 
         return AuthorProfile(
             author_id=author_id,
@@ -113,9 +112,13 @@ class AuthorProfiler:
         link_ratio: float,
         avg_length: float,
         cashtag_density: float,
+        timed_posts: int = 24,
     ) -> float:
         score = 0.0
-        if posting_hours_entropy < 2.0:
+        # n posts can reach at most log2(n) bits, so a fixed cut-off of 2 would
+        # call everyone with fewer than four posts a bot.
+        reachable = math.log2(min(max(timed_posts, 1), 24)) / math.log2(24)
+        if posting_hours_entropy < 2.0 * reachable:
             score += 0.3
         if link_ratio > 0.7:
             score += 0.3

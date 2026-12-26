@@ -3743,8 +3743,14 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             from imst_quant.credibility.pipeline import run_credibility_pipeline
 
             credibility_dir = Path(settings.data.credibility_dir)
-            run_credibility_pipeline(silver_dir, credibility_dir)
-            print("  Credibility profiling complete")
+            risk = run_credibility_pipeline(silver_dir, credibility_dir, date=args.date)
+            if risk.is_empty():
+                print("  Skipped (no silver posts linked to an asset)")
+            else:
+                print(f"  {'Asset':<10} {'Authors':>8} {'Brigade':>8} {'Risk':>6}")
+                for asset, authors, brigade, score in risk.head(10).iter_rows():
+                    print(f"  {asset:<10} {authors:>8} {brigade:>8} {score:>6.2f}")
+                print(f"  Scores written to {credibility_dir}")
         except Exception as e:
             logger.error("credibility_analysis_failed", error=str(e))
             print(f"Warning: Credibility profiling failed: {e}")

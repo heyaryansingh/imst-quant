@@ -1,6 +1,18 @@
 """Author credibility, bot detection, brigade detection."""
 
-from .profiler import AuthorProfiler, AuthorProfile
-from .pipeline import compute_credibility_scores
+from .pipeline import (
+    compute_credibility_scores,
+    detect_brigade,
+    get_manipulation_risk,
+    run_credibility_pipeline,
+)
+from .profiler import AuthorProfile, AuthorProfiler
 
-__all__ = ["AuthorProfiler", "AuthorProfile", "compute_credibility_scores"]
+__all__ = [
+    "AuthorProfile",
+    "AuthorProfiler",
+    "compute_credibility_scores",
+    "detect_brigade",
+    "get_manipulation_risk",
+    "run_credibility_pipeline",
+]
