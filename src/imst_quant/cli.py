@@ -2240,6 +2240,37 @@ Examples:
     )
     drift_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- paper subcommand ---
+    paper_parser = subparsers.add_parser(
+        "paper",
+        help="Replay an order blotter through the paper trading simulator: "
+             "P&L, drawdown, trading costs, positions and rejected orders",
+    )
+    paper_parser.add_argument(
+        "--orders", required=True,
+        help="Parquet or CSV with timestamp, symbol, side (buy/sell), quantity and price",
+    )
+    paper_parser.add_argument(
+        "--cash", type=float, default=100_000.0, help="Starting cash (default: 100000)"
+    )
+    paper_parser.add_argument(
+        "--slippage-bps", type=float, default=10.0, help="Slippage per fill in bps (default: 10)"
+    )
+    paper_parser.add_argument(
+        "--commission", type=float, default=0.005, help="Commission per share (default: 0.005)"
+    )
+    paper_parser.add_argument(
+        "--min-commission", type=float, default=1.0, help="Minimum commission per order (default: 1)"
+    )
+    paper_parser.add_argument(
+        "--max-position", type=float, default=None,
+        help="Reject orders growing a position past this dollar value (default: no limit)",
+    )
+    paper_parser.add_argument(
+        "--no-short", action="store_true", help="Reject sells larger than the held position"
+    )
+    paper_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- sigvalidate subcommand ---
     sigval_parser = subparsers.add_parser(
         "sigvalidate",
@@ -10270,6 +10301,170 @@ def cmd_drift(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_paper(args: argparse.Namespace) -> int:
+    """Replay an order blotter through the paper trading simulator.
+
+    Orders run in timestamp order. Positions are marked at the latest price seen
+    for each symbol, so equity and drawdown are sampled once per order.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 for success, 1 for invalid input or missing data).
+    """
+    import json as json_module
+    import math
+
+    import polars as pl
+
+    from imst_quant.paper_trading import OrderStatus, PaperTradingSimulator, SimulatorConfig
+
+    path = Path(args.orders)
+    if not path.exists():
+        print(f"Error: Orders file not found: {path}")
+        return 1
+    if not (math.isfinite(args.cash) and args.cash > 0):
+        print(f"Error: --cash must be positive, got {args.cash}")
+        return 1
+    if not 0 <= args.slippage_bps < 10_000:
+        print("Error: --slippage-bps must be between 0 and 10000")
+        return 1
+    if not (args.commission >= 0 and args.min_commission >= 0):
+        print("Error: --commission and --min-commission must be non-negative")
+        return 1
+    if args.max_position is not None and not args.max_position > 0:
+        print("Error: --max-position must be positive")
+        return 1
+
+    try:
+        if path.suffix.lower() == ".csv":
+            df = pl.read_csv(path, try_parse_dates=True)
+        else:
+            df = pl.read_parquet(path)
+    except Exception as e:
+        print(f"Error reading orders file: {e}")
+        return 1
+
+    cols = ["timestamp", "symbol", "side", "quantity", "price"]
+    missing = [c for c in cols if c not in df.columns]
+    if missing:
+        print(f"Error: Missing columns {missing}. Available columns: {df.columns}")
+        return 1
+    if df.is_empty():
+        print("Error: orders file has no rows")
+        return 1
+    if not df["timestamp"].dtype.is_temporal():
+        print(f"Error: timestamp column must hold dates, got {df['timestamp'].dtype}")
+        return 1
+
+    # Check the whole blotter first: a half-replayed file gives a misleading result
+    try:
+        df = df.with_columns(
+            pl.col("timestamp").cast(pl.Datetime),
+            pl.col("symbol").cast(pl.String),
+            pl.col("side").cast(pl.String).str.strip_chars().str.to_lowercase(),
+            pl.col("quantity").cast(pl.Float64),
+            pl.col("price").cast(pl.Float64),
+        )
+    except pl.exceptions.PolarsError as e:
+        print(f"Error: orders file has values of the wrong type: {e}")
+        return 1
+    for i, (ts, symbol, side, qty, price) in enumerate(df.select(cols).iter_rows(), start=1):
+        if ts is None or symbol is None:
+            problem = "missing timestamp or symbol"
+        elif side not in ("buy", "sell"):
+            problem = f"side must be buy or sell, got {side!r}"
+        elif qty is None or not (math.isfinite(qty) and qty > 0 and qty == int(qty)):
+            problem = f"quantity must be a positive whole number, got {qty}"
+        elif price is None or not (math.isfinite(price) and price > 0):
+            problem = f"price must be positive, got {price}"
+        else:
+            continue
+        print(f"Error: order {i}: {problem}")
+        return 1
+
+    sim = PaperTradingSimulator(
+        args.cash,
+        SimulatorConfig(
+            slippage_bps=args.slippage_bps,
+            commission_per_share=args.commission,
+            min_commission=args.min_commission,
+            allow_short_selling=not args.no_short,
+            max_position_value=args.max_position,
+        ),
+    )
+    marks: dict = {}
+    peak, max_dd = args.cash, 0.0
+    commission = slippage = traded = 0.0
+    for ts, symbol, side, qty, price in (
+        df.select(cols).sort("timestamp", maintain_order=True).iter_rows()
+    ):
+        marks[symbol] = price
+        cash_before = sim.cash
+        order = sim.submit_order(symbol, int(qty), side, price, timestamp=ts)
+        if order.status == OrderStatus.FILLED:
+            notional = order.price * qty
+            cash_flow = sim.cash - cash_before
+            commission += -cash_flow - notional if side == "buy" else notional - cash_flow
+            slippage += abs(order.price - price) * qty
+            traded += notional
+        equity = sim.get_account_summary(marks)["total_equity"]
+        peak = max(peak, equity)
+        max_dd = max(max_dd, (peak - equity) / peak)
+
+    summary = sim.get_account_summary(marks)
+    positions = [
+        {
+            **p,
+            "last_price": marks[p["symbol"]],
+            "market_value": p["quantity"] * marks[p["symbol"]],
+            "unrealized_pnl": p["quantity"] * (marks[p["symbol"]] - p["avg_cost"]),
+        }
+        for p in sim.get_all_positions()
+    ]
+    rejected = [t for t in sim.get_trade_history() if t["status"] == "rejected"]
+    output = {
+        "initial_cash": args.cash,
+        **{k: v for k, v in summary.items() if k != "unpriced_symbols"},
+        "rejected_orders": len(rejected),
+        "max_drawdown": max_dd,
+        "traded_notional": traded,
+        "commission_paid": commission,
+        "slippage_cost": slippage,
+        "positions": positions,
+        "rejections": rejected,
+    }
+    if args.json:
+        print(json_module.dumps(output, indent=2))
+        return 0
+
+    print("\n=== Paper Trading Replay ===\n")
+    print(f"Orders:         {summary['filled_orders']} filled, {len(rejected)} rejected")
+    print(f"Final equity:   ${summary['total_equity']:,.2f} ({summary['return_pct']:+.2f}%)")
+    print(f"Cash:           ${summary['cash']:,.2f}")
+    print(f"Realized P&L:   ${summary['total_realized_pnl']:,.2f} (before commission)")
+    print(f"Unrealized P&L: ${summary['total_unrealized_pnl']:,.2f}")
+    print(f"Max drawdown:   {max_dd:.2%}")
+    print(f"Costs:          ${commission:,.2f} commission + ${slippage:,.2f} slippage")
+    if positions:
+        print(f"\n{'Symbol':<10}{'Qty':>10}{'Avg cost':>12}{'Last':>12}{'Unrealized':>14}")
+        for p in sorted(positions, key=lambda p: -abs(p["market_value"])):
+            print(
+                f"{p['symbol']:<10}{p['quantity']:>10}{p['avg_cost']:>12.2f}"
+                f"{p['last_price']:>12.2f}{p['unrealized_pnl']:>14,.2f}"
+            )
+    if rejected:
+        print("\nRejected:")
+        for t in rejected:
+            print(
+                f"  {t['timestamp']}  {t['side']:<5}{t['quantity']} {t['symbol']} "
+                f"@ {t['price']:.2f}: {t['reject_reason']}"
+            )
+    print()
+    return 0
+
+
 def cmd_sigvalidate(args: argparse.Namespace) -> int:
     """Gate a trading signal on Sharpe, hit rate and turnover thresholds.
 
@@ -15925,6 +16120,7 @@ COMMANDS = {
         "compare": cmd_compare,
         "taildep": cmd_taildep,
         "drift": cmd_drift,
+        "paper": cmd_paper,
         "sigvalidate": cmd_sigvalidate,
         "stopsweep": cmd_stopsweep,
         "chandelier": cmd_chandelier,
