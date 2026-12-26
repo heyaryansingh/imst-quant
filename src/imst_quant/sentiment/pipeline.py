@@ -4,15 +4,18 @@ import json
 from datetime import date as date_cls
 from datetime import timedelta
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List
 
 import polars as pl
 import structlog
 
 from .aggregation import aggregate_daily_sentiment
+from .finbert import FinBERTAnalyzer
 from .textblob import BaselineSentimentAnalyzer
 
 logger = structlog.get_logger()
+
+SENTIMENT_MODELS = ("textblob", "finbert")
 
 
 def _previous_month(day: str) -> str:
@@ -30,6 +33,12 @@ def _load_influence(influence_dir: Path, month: str) -> Dict[str, float]:
         return {}
 
 
+def _polarities(texts: List[str], analyzer) -> List[float]:
+    if isinstance(analyzer, FinBERTAnalyzer):
+        return [s.sentiment_score for s in analyzer.analyze_batch(texts)]
+    return [analyzer.analyze(t).polarity for t in texts]
+
+
 def silver_to_sentiment(
     silver_dir: Path,
     output_path: Path,
@@ -37,16 +46,22 @@ def silver_to_sentiment(
     influence_scores: Dict[str, float] | None = None,
     influence_dir: Path | None = None,
     as_of_month: str | None = None,
+    model: str = "textblob",
 ) -> None:
     """
-    Read silver posts, compute TextBlob polarity, aggregate daily per asset.
+    Read silver posts, score their polarity, aggregate daily per asset.
 
-    Output: Parquet with columns date, asset_id, sentiment_index, post_count.
+    ``model`` is "textblob" (the paper's baseline) or "finbert", which raises if
+    the model cannot be loaded rather than mixing two scales in one file.
+
+    Output: Parquet with columns date, asset_id, sentiment_index, post_count, model.
     Posts are weighted by author influence when scores are available:
     ``influence_scores`` directly, one month's file with ``as_of_month``, or, with
     only ``influence_dir``, the latest month completed before each post's date.
     With ``date`` set, only that day's rows are replaced in an existing file.
     """
+    if model not in SENTIMENT_MODELS:
+        raise ValueError(f"model must be one of {SENTIMENT_MODELS}, got {model!r}")
     silver_dir = Path(silver_dir)
     output_path = Path(output_path)
     fixed_scores = influence_scores
@@ -76,7 +91,9 @@ def silver_to_sentiment(
     if date:
         parts = [p for p in parts if f"date={date}" in str(p)]
 
-    analyzer = BaselineSentimentAnalyzer()
+    analyzer = (
+        FinBERTAnalyzer(fallback=False) if model == "finbert" else BaselineSentimentAnalyzer()
+    )
     all_rows = []
 
     for part_path in parts:
@@ -84,6 +101,7 @@ def silver_to_sentiment(
         if len(df) == 0:
             continue
 
+        posts, texts = [], []
         for r in df.iter_rows(named=True):
             try:
                 links = json.loads(r.get("entity_links", "[]"))
@@ -91,10 +109,12 @@ def silver_to_sentiment(
                 links = []
             if not links:
                 continue
-            text = r.get("cleaned_text", "") or f"{r.get('title','')} {r.get('selftext','')}"
-            score = analyzer.analyze(text)
-            author_id = str(r.get("author_id", ""))
-            row_date = r.get("date", "")
+            texts.append(
+                r.get("cleaned_text", "") or f"{r.get('title','')} {r.get('selftext','')}"
+            )
+            posts.append((r.get("date", ""), str(r.get("author_id", "")), links))
+
+        for (row_date, author_id, links), polarity in zip(posts, _polarities(texts, analyzer)):
             for link in links:
                 asset_id = link.get("asset_id", "")
                 if not asset_id:
@@ -103,7 +123,7 @@ def silver_to_sentiment(
                     "date": row_date,
                     "asset_id": asset_id,
                     "author_id": author_id,
-                    "polarity": score.polarity,
+                    "polarity": polarity,
                 })
 
     if not all_rows:
@@ -124,6 +144,7 @@ def silver_to_sentiment(
                 "asset_id": asset,
                 "sentiment_index": sent,
                 "post_count": post_count,
+                "model": model,
             })
 
     if not results:
@@ -132,6 +153,14 @@ def silver_to_sentiment(
     if date and output_path.exists():
         # A single-day run refreshes that day and keeps the rest of the history.
         kept = pl.read_parquet(output_path).filter(~pl.col("date").is_in(dates))
+        if "model" not in kept.columns:  # written before finbert was an option
+            kept = kept.with_columns(model=pl.lit("textblob"))
+        others = set(kept["model"].to_list()) - {model}
+        if others:
+            raise ValueError(
+                f"{output_path} holds {'/'.join(sorted(others))} scores for other days; "
+                f"rerun without a date to rescore every day with {model}"
+            )
         out_df = pl.concat([kept, out_df], how="diagonal_relaxed")
     out_df = out_df.sort(["date", "asset_id"])
     output_path.parent.mkdir(parents=True, exist_ok=True)

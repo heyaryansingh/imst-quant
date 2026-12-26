@@ -148,7 +148,7 @@ imst ingest --reddit --market
 # Process through the pipeline
 imst process --all
 
-# Run sentiment analysis
+# Run sentiment analysis (add --sentiment-model finbert for the financial language model)
 imst analyze --sentiment
 
 # Train on the first 70% of dates, backtest the forecasts for the rest

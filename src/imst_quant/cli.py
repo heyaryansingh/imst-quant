@@ -106,6 +106,13 @@ Examples:
         "--sentiment", action="store_true", help="Run sentiment analysis pipeline"
     )
     analyze_parser.add_argument(
+        "--sentiment-model",
+        choices=["textblob", "finbert"],
+        default="textblob",
+        help="Sentiment scorer: textblob (fast baseline) or finbert, a financial "
+             "language model downloaded on first use (default: textblob)",
+    )
+    analyze_parser.add_argument(
         "--influence", action="store_true", help="Train GNN influence model"
     )
     analyze_parser.add_argument(
@@ -3693,7 +3700,7 @@ def cmd_process(args: argparse.Namespace) -> int:
 def cmd_analyze(args: argparse.Namespace) -> int:
     """Handle the analyze subcommand for sentiment, influence, and credibility.
 
-    Runs analysis pipelines including FinBERT sentiment, GNN influence modeling,
+    Runs analysis pipelines including TextBlob or FinBERT sentiment, GNN influence modeling,
     and user credibility profiling.
 
     Args:
@@ -3716,7 +3723,11 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
             output_path = sentiment_dir / "sentiment_aggregates.parquet"
             silver_to_sentiment(
-                silver_dir, output_path, date=args.date, influence_dir=influence_dir
+                silver_dir,
+                output_path,
+                date=args.date,
+                influence_dir=influence_dir,
+                model=args.sentiment_model,
             )
             print(f"  Sentiment aggregates written to {output_path}")
         except Exception as e:
