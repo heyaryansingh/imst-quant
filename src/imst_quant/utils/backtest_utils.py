@@ -115,6 +115,7 @@ def find_drawdown_periods(
 
     in_drawdown = False
     start_idx = None
+    peak_idx = 0
     peak_value = equity_curve[0]
     max_dd = 0.0
     trough_idx = 0
@@ -124,11 +125,13 @@ def find_drawdown_periods(
         current_dd = drawdown[i]
 
         if not in_drawdown:
-            if current_dd < -min_drawdown:
-                # Start of new drawdown
+            if current_value >= peak_value:
+                peak_idx = i
+                peak_value = current_value
+            elif current_dd < -min_drawdown:
+                # Start of new drawdown, dated from the peak it fell from
                 in_drawdown = True
-                start_idx = i - 1  # Previous peak
-                peak_value = equity_curve[start_idx]
+                start_idx = peak_idx
                 max_dd = current_dd
                 trough_idx = i
         else:
@@ -148,6 +151,7 @@ def find_drawdown_periods(
                     "duration": i - start_idx,
                 })
                 in_drawdown = False
+                peak_idx = i
                 peak_value = current_value
 
     # If still in drawdown at end
@@ -337,6 +341,7 @@ def calculate_consecutive_outcomes(
         else:
             current_win_streak = 0
             current_loss_streak = 0
+            current_streak = 0
 
     return {
         "current_streak": current_streak,
@@ -424,11 +429,19 @@ def generate_performance_summary(
     total_return = (equity_curve[-1] - initial_capital) / initial_capital
     final_value = equity_curve[-1]
 
-    # Drawdown analysis
-    underwater = calculate_underwater_curve(equity_curve)
+    # Drawdown analysis, measured from the starting capital: a curve built by
+    # generate_equity_curve begins after the first return, which would otherwise
+    # hide any loss taken in the opening periods.
+    funded_curve = pl.concat(
+        [
+            pl.Series("equity", [float(initial_capital)]),
+            equity_curve.cast(pl.Float64).rename("equity"),
+        ]
+    )
+    underwater = calculate_underwater_curve(funded_curve)
     max_dd = abs(float(underwater.min()))
 
-    recovery = calculate_recovery_time(equity_curve)
+    recovery = calculate_recovery_time(funded_curve)
 
     summary = {
         "initial_capital": initial_capital,
