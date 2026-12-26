@@ -86,9 +86,12 @@ def train_forecaster(
     window: int = 5,
     epochs: int = 20,
     lr: float = 0.001,
+    train_end: str | None = None,
 ) -> nn.Module:
-    """Train forecaster on gold features."""
+    """Train forecaster on gold features dated before ``train_end`` (default: all)."""
     df = pl.read_parquet(features_path)
+    if train_end is not None:
+        df = df.filter(pl.col("date") < pl.lit(train_end))
     X, y = _prepare_data(df, window=window)
     if X is None or len(X) < 10:
         raise ValueError("Insufficient data")

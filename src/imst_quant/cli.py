@@ -147,7 +147,12 @@ Examples:
         "--train-only", action="store_true", help="Only train, skip backtest"
     )
     backtest_parser.add_argument(
-        "--backtest-only", action="store_true", help="Only backtest with existing features"
+        "--backtest-only", action="store_true",
+        help="Backtest the forecasts saved by an earlier run of this model",
+    )
+    backtest_parser.add_argument(
+        "--test-fraction", type=float, default=0.3,
+        help="Share of dates held out and backtested out of sample (default: 0.3)",
     )
 
     # --- status subcommand ---
@@ -3755,26 +3760,48 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     gold_dir = Path(settings.data.gold_dir)
     features_path = gold_dir / "features.parquet"
 
-    if not features_path.exists() and not args.train_only:
+    if not features_path.exists():
         print(f"Error: Features file not found at {features_path}")
         print("Run 'imst process --build-features' first.")
         return 1
 
-    model = None
+    predictions_path = gold_dir / f"{args.model}_predictions.parquet"
+    model_path = gold_dir / (
+        "lightgbm_model.txt" if args.model == "lightgbm" else f"{args.model}_model.pt"
+    )
 
     if not args.backtest_only:
         print(f"Training {args.model.upper()} forecaster...")
         try:
-            from imst_quant.models.train import train_forecaster
+            if args.train_only:
+                # Nothing is held out: this is the model to deploy.
+                if args.model == "lightgbm":
+                    from imst_quant.models.lightgbm_model import train_lightgbm
 
-            model_path = gold_dir / f"{args.model}_model.pt"
-            model = train_forecaster(
-                features_path=features_path,
-                model_type=args.model,
-                output_path=model_path,
-                window=args.window,
-                epochs=args.epochs,
-            )
+                    if train_lightgbm(features_path, output_path=model_path) is None:
+                        raise RuntimeError("lightgbm is not installed")
+                else:
+                    from imst_quant.models.train import train_forecaster
+
+                    train_forecaster(
+                        features_path=features_path,
+                        model_type=args.model,
+                        output_path=model_path,
+                        window=args.window,
+                        epochs=args.epochs,
+                    )
+            else:
+                from imst_quant.models.out_of_sample import out_of_sample_predictions
+
+                out_of_sample_predictions(
+                    features_path,
+                    model_type=args.model,
+                    window=args.window,
+                    epochs=args.epochs,
+                    test_fraction=args.test_fraction,
+                    model_path=model_path,
+                ).write_parquet(predictions_path)
+                print(f"  Forecasts saved to {predictions_path}")
             print(f"  Model saved to {model_path}")
         except Exception as e:
             logger.error("training_failed", error=str(e))
@@ -3782,16 +3809,28 @@ def cmd_backtest(args: argparse.Namespace) -> int:
             return 1
 
     if not args.train_only:
+        if not predictions_path.exists():
+            print(f"Error: No saved forecasts at {predictions_path}")
+            print(f"Run 'imst backtest --model {args.model}' first.")
+            return 1
         print("Running backtest...")
         try:
+            import polars as pl
+
             from imst_quant.trading.backtest import run_backtest
 
+            predictions = pl.read_parquet(predictions_path)
             results = run_backtest(
                 features_path=features_path,
-                predictions=None,  # Use simple signal strategy
+                predictions=predictions,
                 transaction_cost=args.transaction_cost,
             )
             print("\n--- Backtest Results ---")
+            print(
+                f"  Out of sample: {predictions['date'].min()} to "
+                f"{predictions['date'].max()} ({results['days']} days)"
+            )
+            print(f"  Hit Rate:     {results['hit_rate']:.2%}")
             print(f"  Total PnL:    {results['total_pnl']:.4f}")
             print(f"  Sharpe Ratio: {results['sharpe']:.4f}")
             print(f"  Total Trades: {results['trades']}")

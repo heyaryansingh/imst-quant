@@ -5,21 +5,27 @@ from typing import List
 
 import polars as pl
 
-from .train import _feature_matrix, add_direction_target
+from .train import FEATURE_COLS, _feature_matrix, add_direction_target
 
 
 def train_lightgbm(
     features_path: Path,
     output_path: Path | None = None,
     feature_cols: List[str] | None = None,
+    train_end: str | None = None,
 ) -> object:
-    """Train LightGBM. Returns None if lightgbm not installed."""
+    """Train LightGBM on rows dated before ``train_end`` (default: all).
+
+    Returns None if lightgbm is not installed.
+    """
     try:
         import lightgbm as lgb
     except ImportError:
         return None
     df = pl.read_parquet(features_path)
-    cols = feature_cols or ["return_1d", "volatility_30d", "sentiment_index"]
+    if train_end is not None:
+        df = df.filter(pl.col("date") < pl.lit(train_end))
+    cols = feature_cols or FEATURE_COLS
     cols = [c for c in cols if c in df.columns]
     df = add_direction_target(df)
     X = _feature_matrix(df, cols)

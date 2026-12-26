@@ -151,8 +151,8 @@ imst process --all
 # Run sentiment analysis
 imst analyze --sentiment
 
-# Train a forecasting model and backtest
-imst backtest --model lstm --epochs 20
+# Train on the first 70% of dates, backtest the forecasts for the rest
+imst backtest --model lstm --epochs 20 --test-fraction 0.3
 ```
 
 ### Using Make
