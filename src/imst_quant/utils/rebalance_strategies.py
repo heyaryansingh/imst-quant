@@ -10,9 +10,29 @@ Functions:
     cost_aware_rebalance: Minimize transaction costs in rebalancing
 """
 
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Tuple
+
 import polars as pl
+
+
+def _book(
+    snapshot: pl.DataFrame, target_weights: Dict[str, float], asset_col: str, value_col: str
+) -> Tuple[float, Dict[str, Tuple[float, float]]]:
+    """Total value and {asset: (current weight, target weight)} for one date.
+
+    Several lots of an asset are summed. Holdings without a target get target 0,
+    so the adjustments sell them and always net to zero.
+    """
+    held: Dict[str, float] = {}
+    for asset, value in snapshot.select(asset_col, value_col).iter_rows():
+        held[asset] = held.get(asset, 0.0) + (value or 0.0)
+    total = sum(held.values())
+    if total <= 0:
+        return total, {}
+    return total, {
+        a: (held.get(a, 0.0) / total, target_weights.get(a, 0.0))
+        for a in [*target_weights, *(a for a in held if a not in target_weights)]
+    }
 
 
 def calendar_rebalance(
@@ -64,31 +84,15 @@ def calendar_rebalance(
         # Get portfolio snapshot at rebalance date
         snapshot = df.filter(pl.col(date_col) == rebal_date)
 
-        # Calculate current weights
-        total_value = snapshot[value_col].sum()
+        total_value, book = _book(snapshot, target_weights, asset_col, value_col)
 
-        if total_value == 0:
-            continue
-
-        current_weights = (
-            snapshot
-            .group_by(asset_col)
-            .agg((pl.col(value_col).sum() / total_value).alias("current_weight"))
-        )
-
-        # Calculate adjustments for each asset
-        for asset, target_weight in target_weights.items():
-            current = current_weights.filter(pl.col(asset_col) == asset)
-            current_weight = current["current_weight"][0] if len(current) > 0 else 0.0
-
-            adjustment = (target_weight - current_weight) * total_value
-
+        for asset, (current_weight, target_weight) in book.items():
             rebalancing_instructions.append({
                 "rebalance_date": rebal_date,
                 "asset": asset,
                 "current_weight": current_weight,
                 "target_weight": target_weight,
-                "adjustment": adjustment,
+                "adjustment": (target_weight - current_weight) * total_value,
             })
 
     return pl.DataFrame(rebalancing_instructions)
@@ -120,50 +124,22 @@ def threshold_rebalance(
     if df.is_empty():
         return pl.DataFrame()
 
-    # Calculate daily weights
-    daily_totals = df.group_by(date_col).agg(pl.col(value_col).sum().alias("total_value"))
-
-    df_with_totals = df.join(daily_totals, on=date_col)
-
-    df_weights = df_with_totals.with_columns(
-        (pl.col(value_col) / pl.col("total_value")).alias("weight")
-    )
-
-    # Check drift for each asset
     rebalance_signals = []
 
-    for date in df_weights[date_col].unique().sort():
-        snapshot = df_weights.filter(pl.col(date_col) == date)
+    for date in df[date_col].unique().sort():
+        snapshot = df.filter(pl.col(date_col) == date)
+        total_value, book = _book(snapshot, target_weights, asset_col, value_col)
+        max_drift = max((abs(c - t) for c, t in book.values()), default=0.0)
 
-        needs_rebalance = False
-        max_drift = 0.0
-
-        for asset, target_weight in target_weights.items():
-            asset_data = snapshot.filter(pl.col(asset_col) == asset)
-            current_weight = asset_data["weight"][0] if len(asset_data) > 0 else 0.0
-
-            drift = abs(current_weight - target_weight)
-            max_drift = max(max_drift, drift)
-
-            if drift > drift_threshold:
-                needs_rebalance = True
-
-        if needs_rebalance:
-            total_value = snapshot["total_value"][0]
-
-            for asset, target_weight in target_weights.items():
-                asset_data = snapshot.filter(pl.col(asset_col) == asset)
-                current_weight = asset_data["weight"][0] if len(asset_data) > 0 else 0.0
-
-                adjustment = (target_weight - current_weight) * total_value
-
+        if max_drift > drift_threshold:
+            for asset, (current_weight, target_weight) in book.items():
                 rebalance_signals.append({
                     "rebalance_date": date,
                     "asset": asset,
                     "current_weight": current_weight,
                     "target_weight": target_weight,
                     "drift": abs(current_weight - target_weight),
-                    "adjustment": adjustment,
+                    "adjustment": (target_weight - current_weight) * total_value,
                     "max_drift": max_drift,
                 })
 
@@ -217,14 +193,17 @@ def volatility_based_rebalance(
         df_vol
         .group_by(date_col)
         .agg(pl.col("volatility").mean().alias("portfolio_vol"))
+        .sort(date_col)
     )
 
     # Determine rebalancing frequency based on volatility
     rebalance_schedule = []
+    previous = None
 
     for row in portfolio_vol.iter_rows(named=True):
         date = row[date_col]
         vol = row["portfolio_vol"]
+        last_session, previous = previous, date
 
         if vol is None:
             continue
@@ -241,7 +220,7 @@ def volatility_based_rebalance(
             "date": date,
             "portfolio_vol": vol,
             "frequency": frequency,
-            "should_rebalance": _check_rebalance_day(date, frequency),
+            "should_rebalance": _is_new_period(last_session, date, frequency),
         })
 
     return pl.DataFrame(rebalance_schedule)
@@ -258,13 +237,15 @@ def cost_aware_rebalance(
 ) -> pl.DataFrame:
     """Minimize transaction costs in rebalancing decisions.
 
-    Only rebalances when expected benefit exceeds transaction costs.
+    Only rebalances when the weight misallocation removed, net of transaction
+    costs, exceeds ``min_improvement`` of portfolio value.
 
     Args:
         df: DataFrame with portfolio positions
         target_weights: Dictionary mapping asset names to target weights
         transaction_cost_pct: Transaction cost as percentage (e.g., 0.001 = 0.1%)
-        min_improvement: Minimum expected improvement to trigger rebalance
+        min_improvement: Net improvement needed to trade, as a fraction of
+            portfolio value (e.g., 0.002 = 0.2%)
         date_col: Column name for dates
         asset_col: Column name for asset identifiers
         value_col: Column name for position values
@@ -275,64 +256,28 @@ def cost_aware_rebalance(
     if df.is_empty():
         return pl.DataFrame()
 
-    # Calculate current weights and total value
-    daily_totals = df.group_by(date_col).agg(pl.col(value_col).sum().alias("total_value"))
-
-    df_with_totals = df.join(daily_totals, on=date_col)
-
-    df_weights = df_with_totals.with_columns(
-        (pl.col(value_col) / pl.col("total_value")).alias("weight")
-    )
-
     cost_efficient_rebalancing = []
 
-    for date in df_weights[date_col].unique().sort():
-        snapshot = df_weights.filter(pl.col(date_col) == date)
-        total_value = snapshot["total_value"][0]
+    for date in df[date_col].unique().sort():
+        snapshot = df.filter(pl.col(date_col) == date)
+        total_value, book = _book(snapshot, target_weights, asset_col, value_col)
 
-        # Calculate total adjustment needed
-        total_adjustment_value = 0.0
-        adjustments = {}
+        # Dollars held in the wrong place, all of which would have to be traded
+        expected_benefit = sum(abs(c - t) for c, t in book.values()) * total_value
+        net_benefit = expected_benefit * (1 - transaction_cost_pct)
 
-        for asset, target_weight in target_weights.items():
-            asset_data = snapshot.filter(pl.col(asset_col) == asset)
-            current_weight = asset_data["weight"][0] if len(asset_data) > 0 else 0.0
-
-            adjustment = (target_weight - current_weight) * total_value
-            adjustments[asset] = adjustment
-            total_adjustment_value += abs(adjustment)
-
-        # Calculate transaction costs
-        transaction_cost = total_adjustment_value * transaction_cost_pct
-
-        # Estimate benefit (reduced tracking error)
-        tracking_error = sum(
-            abs(current_weight - target_weight)
-            for asset, target_weight in target_weights.items()
-            for current_weight in [
-                snapshot.filter(pl.col(asset_col) == asset)["weight"][0]
-                if len(snapshot.filter(pl.col(asset_col) == asset)) > 0
-                else 0.0
-            ]
-        )
-
-        expected_benefit = tracking_error * total_value
-
-        # Only rebalance if benefit > cost + minimum improvement
-        if expected_benefit > transaction_cost * (1 + min_improvement):
-            for asset, adjustment in adjustments.items():
-                current = snapshot.filter(pl.col(asset_col) == asset)
-                current_weight = current["weight"][0] if len(current) > 0 else 0.0
-
+        if net_benefit > min_improvement * total_value:
+            for asset, (current_weight, target_weight) in book.items():
+                adjustment = (target_weight - current_weight) * total_value
                 cost_efficient_rebalancing.append({
                     "rebalance_date": date,
                     "asset": asset,
                     "current_weight": current_weight,
-                    "target_weight": target_weights[asset],
+                    "target_weight": target_weight,
                     "adjustment": adjustment,
                     "transaction_cost": abs(adjustment) * transaction_cost_pct,
                     "expected_benefit": expected_benefit,
-                    "net_benefit": expected_benefit - transaction_cost,
+                    "net_benefit": net_benefit,
                 })
 
     return pl.DataFrame(cost_efficient_rebalancing) if cost_efficient_rebalancing else pl.DataFrame()
@@ -342,7 +287,7 @@ def _get_period_format(frequency: str) -> str:
     """Get date format string for period grouping."""
     formats = {
         "daily": "%Y-%m-%d",
-        "weekly": "%Y-W%W",
+        "weekly": "%G-W%V",  # ISO week, so the week of 1 January is not split in two
         "monthly": "%Y-%m",
         "quarterly": "%Y-Q%q",
         "yearly": "%Y",
@@ -350,12 +295,7 @@ def _get_period_format(frequency: str) -> str:
     return formats.get(frequency, "%Y-%m")
 
 
-def _check_rebalance_day(date, frequency: str) -> bool:
-    """Check if given date should trigger rebalancing for frequency."""
-    if frequency == "daily":
-        return True
-    elif frequency == "weekly":
-        return date.weekday() == 0  # Monday
-    elif frequency == "monthly":
-        return date.day == 1
-    return False
+def _is_new_period(previous, date, frequency: str) -> bool:
+    """True on the first session of each period, whatever weekday or day of month it is."""
+    fmt = _get_period_format(frequency)
+    return previous is None or previous.strftime(fmt) != date.strftime(fmt)
