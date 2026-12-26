@@ -748,6 +748,11 @@ Examples:
         help="Max acceptable data age in hours (default: 24)",
     )
     health_parser.add_argument(
+        "--tickers",
+        help="Comma-separated tickers that must have prices "
+             "(default: the configured equity tickers)",
+    )
+    health_parser.add_argument(
         "--json", action="store_true", help="Output results as JSON"
     )
 
@@ -6275,8 +6280,9 @@ def cmd_health(args: argparse.Namespace) -> int:
     """
     from imst_quant.config.settings import Settings
     from imst_quant.utils.health_check import (
-        check_pipeline_health,
         check_data_freshness,
+        check_pipeline_health,
+        validate_data_coverage,
     )
     import json as json_module
 
@@ -6306,6 +6312,19 @@ def cmd_health(args: argparse.Namespace) -> int:
     else:
         # Check full pipeline health
         health = check_pipeline_health(data_dir, lookback_days=args.lookback_days)
+        tickers = (
+            [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
+            if args.tickers
+            else settings.market.equity_tickers
+        )
+        coverage = validate_data_coverage(data_dir, tickers)
+        health["coverage"] = coverage
+        if not coverage["valid"]:
+            health["status"] = "warning"
+            health["alerts"].append(coverage["reason"])
+            health["recommendations"].append(
+                "Run: imst ingest --market, then imst process --raw-to-bronze"
+            )
 
         if args.json:
             print(json_module.dumps(health, indent=2))
@@ -6321,6 +6340,10 @@ def cmd_health(args: argparse.Namespace) -> int:
                     print(f"  {recent} {layer:12s}: {info['file_count']} files ({info['total_size_mb']} MB)")
                 else:
                     print(f"  ✗ {layer:12s}: NOT FOUND")
+
+            print("\nPrice Coverage (latest bar):")
+            for ticker in tickers:
+                print(f"  {ticker:12s}: {coverage['latest_date'].get(ticker) or 'NO DATA'}")
 
             if health["alerts"]:
                 print("\n⚠ Alerts:")

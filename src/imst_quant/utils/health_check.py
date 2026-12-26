@@ -4,8 +4,10 @@ Validate data quality and pipeline status across all medallion layers.
 """
 
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from datetime import datetime, timedelta
+
+import polars as pl
 import structlog
 
 logger = structlog.get_logger()
@@ -14,7 +16,7 @@ logger = structlog.get_logger()
 def check_pipeline_health(
     data_dir: Path,
     lookback_days: int = 7,
-) -> Dict[str, any]:
+) -> Dict[str, Any]:
     """Check health status of the entire data pipeline.
 
     Args:
@@ -66,7 +68,7 @@ def check_pipeline_health(
     return health
 
 
-def _check_layer_health(layer_path: Path, cutoff_date: datetime) -> Dict[str, any]:
+def _check_layer_health(layer_path: Path, cutoff_date: datetime) -> Dict[str, Any]:
     """Check health of a single data layer.
 
     Args:
@@ -107,7 +109,7 @@ def check_data_freshness(
     data_dir: Path,
     layer: str = "gold",
     max_age_hours: int = 24,
-) -> Dict[str, any]:
+) -> Dict[str, Any]:
     """Check if data in a layer is fresh enough for trading.
 
     Args:
@@ -157,41 +159,61 @@ def check_data_freshness(
 def validate_data_coverage(
     data_dir: Path,
     required_tickers: Optional[List[str]] = None,
-) -> Dict[str, any]:
-    """Validate that all required tickers have data coverage.
+    max_lag_days: int = 7,
+) -> Dict[str, Any]:
+    """Check that every required ticker has prices that keep up with the others.
+
+    Reads the bronze market layer. A ticker whose last bar is more than
+    ``max_lag_days`` older than the newest bar of any ticker is stale: its feed
+    stopped (delisted, renamed or failing) while the layer as a whole looks fresh.
 
     Args:
         data_dir: Root data directory
         required_tickers: List of ticker symbols that must have data
+        max_lag_days: Calendar days a ticker may trail the newest bar
 
     Returns:
-        Dict with coverage status and missing tickers
+        Dict with valid, required_tickers, missing_tickers, stale_tickers and
+        latest_date per ticker, plus a reason when not valid
     """
     if required_tickers is None:
         required_tickers = ["AAPL", "JNJ", "JPM", "XOM"]  # Default from settings
 
-    silver_path = data_dir / "silver"
-    if not silver_path.exists():
-        return {
-            "valid": False,
-            "reason": "Silver layer does not exist",
-            "missing_tickers": required_tickers,
-        }
+    files = sorted((Path(data_dir) / "bronze" / "market").glob("date=*/data.parquet"))
+    latest: Dict[str, str] = {}
+    for f in files:  # oldest partition first, so later dates overwrite
+        day = f.parent.name.removeprefix("date=")
+        try:
+            df = pl.read_parquet(f, hive_partitioning=False)
+            tickers = df.filter(pl.col("close").is_not_null())["ticker"].unique()
+        except Exception as e:
+            logger.warning("coverage_partition_unreadable", path=str(f), error=str(e))
+            continue
+        latest.update(dict.fromkeys(tickers.drop_nulls().to_list(), day))
 
-    # This is a simplified check - in production, parse parquet files
-    coverage = {
-        "valid": True,
+    missing = [t for t in required_tickers if t not in latest]
+    stale = []
+    if latest:
+        cutoff = datetime.fromisoformat(max(latest.values())) - timedelta(days=max_lag_days)
+        stale = [
+            t for t in required_tickers
+            if t in latest and datetime.fromisoformat(latest[t]) < cutoff
+        ]
+
+    coverage: Dict[str, Any] = {
+        "valid": not missing and not stale,
         "required_tickers": required_tickers,
-        "missing_tickers": [],
-        "data_files": [],
+        "missing_tickers": missing,
+        "stale_tickers": stale,
+        "latest_date": {t: latest.get(t) for t in required_tickers},
     }
-
-    data_files = list(silver_path.rglob("*.parquet"))
-    coverage["data_files"] = [str(f) for f in data_files]
-
-    if not data_files:
-        coverage["valid"] = False
-        coverage["missing_tickers"] = required_tickers
-        coverage["reason"] = "No parquet files found in silver layer"
-
+    problems = []
+    if missing:
+        problems.append(f"No prices for {', '.join(missing)}")
+    if stale:
+        problems.append(
+            "Prices stopped for " + ", ".join(f"{t} ({latest[t]})" for t in stale)
+        )
+    if problems:
+        coverage["reason"] = "; ".join(problems)
     return coverage
