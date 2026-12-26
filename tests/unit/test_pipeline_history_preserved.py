@@ -71,3 +71,26 @@ def test_influence_scores_never_come_from_a_later_month(tmp_path):
     assert load_influence_scores(tmp_path, "2024-01") == {"a": 0.1}
     assert load_influence_scores(tmp_path, "2024-03") == {"a": 0.9}
     assert load_influence_scores(tmp_path, "2023-11") == {}
+
+
+def test_sentiment_uses_last_completed_month_of_influence(tmp_path):
+    for month, author in (("2023-12", "bull"), ("2024-01", "bear")):
+        pl.DataFrame({"author_id": [author], "influence_score": [1.0]}).write_parquet(
+            tmp_path / f"influence_{month}.parquet"
+        )
+    link = json.dumps([{"asset_id": "AAPL", "confidence": 1.0}])
+    out = tmp_path / "reddit/date=2024-01-05"
+    out.mkdir(parents=True)
+    pl.DataFrame({
+        "author_id": ["bull", "bear"], "date": ["2024-01-05"] * 2,
+        "cleaned_text": ["great", "awful"], "entity_links": [link] * 2,
+    }).write_parquet(out / "posts_enriched.parquet")
+
+    def index(**kwargs):
+        silver_to_sentiment(tmp_path, tmp_path / "s.parquet", **kwargs)
+        return pl.read_parquet(tmp_path / "s.parquet")["sentiment_index"][0]
+
+    # December's favourite counts double on 5 January; January's is not known yet.
+    great, awful = 0.8, -1.0
+    assert index() == (great + awful) / 2
+    assert abs(index(influence_dir=tmp_path) - (2 * great + awful) / 3) < 1e-9

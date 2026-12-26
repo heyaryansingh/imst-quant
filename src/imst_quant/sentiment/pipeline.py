@@ -1,6 +1,8 @@
 """Silver to sentiment aggregates pipeline."""
 
 import json
+from datetime import date as date_cls
+from datetime import timedelta
 from pathlib import Path
 from typing import Dict
 
@@ -11,6 +13,21 @@ from .aggregation import aggregate_daily_sentiment
 from .textblob import BaselineSentimentAnalyzer
 
 logger = structlog.get_logger()
+
+
+def _previous_month(day: str) -> str:
+    first = date_cls.fromisoformat(str(day)[:10]).replace(day=1)
+    return (first - timedelta(days=1)).strftime("%Y-%m")
+
+
+def _load_influence(influence_dir: Path, month: str) -> Dict[str, float]:
+    try:
+        from imst_quant.influence import load_influence_scores
+
+        return load_influence_scores(Path(influence_dir), month)
+    except Exception as e:
+        logger.warning("influence_scores_unavailable", month=month, error=str(e))
+        return {}
 
 
 def silver_to_sentiment(
@@ -25,17 +42,31 @@ def silver_to_sentiment(
     Read silver posts, compute TextBlob polarity, aggregate daily per asset.
 
     Output: Parquet with columns date, asset_id, sentiment_index, post_count.
+    Posts are weighted by author influence when scores are available:
+    ``influence_scores`` directly, one month's file with ``as_of_month``, or, with
+    only ``influence_dir``, the latest month completed before each post's date.
     With ``date`` set, only that day's rows are replaced in an existing file.
     """
     silver_dir = Path(silver_dir)
     output_path = Path(output_path)
-    if influence_scores is None and influence_dir and as_of_month:
-        try:
-            from imst_quant.influence import load_influence_scores
-            influence_scores = load_influence_scores(Path(influence_dir), as_of_month)
-        except Exception:
-            influence_scores = {}
-    influence_scores = influence_scores or {}
+    fixed_scores = influence_scores
+    if fixed_scores is None and influence_dir and as_of_month:
+        fixed_scores = _load_influence(influence_dir, as_of_month)
+    monthly: Dict[str, Dict[str, float]] = {}
+
+    def scores_for(day: str) -> Dict[str, float]:
+        """Author weights usable on ``day``: scores from months already over."""
+        if fixed_scores is not None or not influence_dir:
+            return fixed_scores or {}
+        month = _previous_month(day)
+        if month not in monthly:
+            # Authors too quiet for the influence graph weigh 1.0 in the average,
+            # so scores (0-1) are added to that rather than ranking below it.
+            monthly[month] = {
+                a: 1.0 + s for a, s in _load_influence(influence_dir, month).items()
+            }
+        return monthly[month]
+
     silver_reddit = silver_dir / "reddit"
     if not silver_reddit.exists():
         logger.warning("silver_reddit_missing", path=str(silver_reddit))
@@ -83,7 +114,7 @@ def silver_to_sentiment(
     dates = posts_df["date"].unique().to_list()
     results = []
     for d in dates:
-        idx = aggregate_daily_sentiment(posts_df, d, influence_scores)
+        idx = aggregate_daily_sentiment(posts_df, d, scores_for(d))
         count_df = posts_df.filter(pl.col("date") == d).group_by("asset_id").agg(pl.len().alias("post_count"))
         for asset, sent in idx.items():
             count_row = count_df.filter(pl.col("asset_id") == asset)

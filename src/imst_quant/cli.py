@@ -3705,7 +3705,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             from imst_quant.sentiment.pipeline import silver_to_sentiment
 
             output_path = sentiment_dir / "sentiment_aggregates.parquet"
-            silver_to_sentiment(silver_dir, output_path, date=args.date)
+            silver_to_sentiment(
+                silver_dir, output_path, date=args.date, influence_dir=influence_dir
+            )
             print(f"  Sentiment aggregates written to {output_path}")
         except Exception as e:
             logger.error("sentiment_analysis_failed", error=str(e))

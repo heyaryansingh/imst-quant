@@ -23,7 +23,9 @@ def main():
     silver_dir = Path(settings.data.silver_dir)
     output_path = Path(settings.data.sentiment_dir) / "sentiment_aggregates.parquet"
 
-    silver_to_sentiment(silver_dir, output_path, date=args.date)
+    silver_to_sentiment(
+        silver_dir, output_path, date=args.date, influence_dir=settings.data.influence_dir
+    )
     print("Done.")
     return 0
 
