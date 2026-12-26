@@ -4,7 +4,7 @@ Combines sentiment from multiple sources (Reddit, news, social media, technical 
 using Bayesian fusion, time-decay weighting, and source credibility scoring.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
@@ -91,7 +91,7 @@ class SentimentFusion:
         Returns:
             Time weight (0-1)
         """
-        hours_ago = (current_time - signal_time).total_seconds() / 3600
+        hours_ago = max((current_time - signal_time).total_seconds() / 3600, 0.0)
         decay_rate = np.log(2) / self.time_decay_hours  # Half-life decay
         weight = np.exp(-decay_rate * hours_ago)
         return weight
@@ -115,8 +115,9 @@ class SentimentFusion:
 
         # Convert to agreement score (lower std = higher agreement)
         # std of 0 = perfect agreement (1.0)
-        # std of 2 = complete disagreement (0.0)
-        agreement = 1.0 - min(std / 2.0, 1.0)
+        # std of 1 = complete disagreement (0.0): the most a set of scores in
+        # [-1, 1] can reach, when half are fully bullish and half fully bearish
+        agreement = float(1.0 - min(std, 1.0))
 
         return agreement
 
@@ -254,13 +255,12 @@ class SentimentFusion:
         Returns:
             FusedSentiment object
         """
-        if current_time is None:
-            current_time = datetime.now()
-
         # Filter by confidence threshold
         valid_signals = [
             s for s in signals
-            if s.confidence >= self.min_confidence and s.symbol == symbol
+            if s.confidence >= self.min_confidence
+            and s.symbol == symbol
+            and np.isfinite(s.sentiment)
         ]
 
         if not valid_signals:
@@ -276,11 +276,18 @@ class SentimentFusion:
                 uncertainty=1.0
             )
 
-        # Apply credibility weights
-        for signal in valid_signals:
-            signal.credibility = self.credibility_weights.get(
-                signal.source, 1.0
+        if current_time is None:
+            # Match the signals' timezone; naive and aware datetimes can't subtract
+            current_time = datetime.now(valid_signals[0].timestamp.tzinfo)
+
+        # Scale each signal's own credibility by its source weight, on copies so
+        # the caller's signals keep their values
+        valid_signals = [
+            replace(
+                s, credibility=s.credibility * self.credibility_weights.get(s.source, 1.0)
             )
+            for s in valid_signals
+        ]
 
         # Calculate different fusion methods
         volume_weighted = self.volume_weighted_fusion(valid_signals)
@@ -364,6 +371,8 @@ class SentimentFusion:
             })
 
         df = pd.DataFrame(data)
+        if df.empty:
+            return df
         df = df.sort_values('confidence', ascending=False)
 
         return df
