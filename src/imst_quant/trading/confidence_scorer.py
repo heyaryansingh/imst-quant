@@ -61,7 +61,7 @@ class SignalConfidenceScorer:
 
         Args:
             signal: Trading signal (-1, 0, 1)
-            prob: Model probability (0-1)
+            prob: Model probability of an up move (0-1)
             technical_score: Technical indicator agreement score (0-1)
             volume_score: Volume confirmation score (0-1)
             volatility_score: Volatility regime score (0-1)
@@ -76,8 +76,10 @@ class SignalConfidenceScorer:
         if signal == 0:
             return 0.0  # No confidence in neutral signals
 
-        # Convert probability to distance from 0.5
-        prob_score = abs(prob - 0.5) * 2  # Scale to 0-1
+        # Conviction in the signal's own direction: a model that says 10% up
+        # supports a short, and gives a long no credit
+        edge = (prob - 0.5) * 2 * (1 if signal > 0 else -1)
+        prob_score = max(edge, 0.0) if np.isfinite(edge) else 0.0
 
         # Weighted combination
         confidence = (
@@ -123,26 +125,9 @@ class SignalConfidenceScorer:
             logger.warning("No technical indicator columns found, returning zeros")
             return pd.Series(0.0, index=df.index)
 
-        # Count agreements
-        scores = []
-        for idx, row in df.iterrows():
-            primary_signal = row[signal_col]
-
-            if primary_signal == 0:
-                scores.append(0.0)
-                continue
-
-            # Count indicators agreeing with primary signal
-            agreements = sum(
-                1 for col in indicator_cols
-                if row[col] == primary_signal
-            )
-
-            # Score is fraction of indicators agreeing
-            score = agreements / len(indicator_cols)
-            scores.append(score)
-
-        return pd.Series(scores, index=df.index)
+        # Fraction of indicators agreeing with the primary signal
+        agreement = df[indicator_cols].eq(df[signal_col], axis=0).mean(axis=1)
+        return agreement.where(df[signal_col] != 0, 0.0)
 
     def volume_confirmation_score(
         self,
@@ -189,19 +174,10 @@ class SignalConfidenceScorer:
         # 2. Price change is significant
         # 3. There's a non-zero signal
 
-        scores = []
-        for idx, row in df.iterrows():
-            if row[signal_col] == 0:
-                scores.append(0.0)
-                continue
-
-            vol_component = min(volume_ratio.loc[idx] / 2, 1.0) if not pd.isna(volume_ratio.loc[idx]) else 0.5
-            price_component = min(price_change.loc[idx] * 10, 0.5) if not pd.isna(price_change.loc[idx]) else 0.0
-
-            score = vol_component + price_component
-            scores.append(min(score, 1.0))
-
-        return pd.Series(scores, index=df.index)
+        vol_component = (volume_ratio / 2).clip(upper=1.0).fillna(0.5)
+        price_component = (price_change * 10).clip(upper=0.5).fillna(0.0)
+        score = (vol_component + price_component).clip(upper=1.0)
+        return score.where(df[signal_col] != 0, 0.0)
 
     def volatility_regime_score(
         self,
@@ -233,26 +209,22 @@ class SignalConfidenceScorer:
         # Calculate rolling volatility
         rolling_vol = df[returns_col].rolling(window=lookback).std()
 
-        # Historical volatility percentiles
-        vol_low = rolling_vol.quantile(low_vol_percentile)
-        vol_high = rolling_vol.quantile(high_vol_percentile)
+        # Percentiles of the volatility seen so far; full-sample ones would leak
+        # future volatility into past scores
+        history = rolling_vol.expanding(min_periods=1)
+        vol_low = history.quantile(low_vol_percentile)
+        vol_high = history.quantile(high_vol_percentile)
 
-        # Score calculation
-        def vol_score(vol):
-            if pd.isna(vol):
-                return 0.5  # Neutral if no data
-
-            if vol < vol_low:
-                # Too low volatility (choppy market)
-                return 0.4
-            elif vol > vol_high:
-                # Too high volatility (risky)
-                return 0.5
-            else:
-                # Medium volatility (favorable)
-                return 0.9
-
-        return rolling_vol.apply(vol_score)
+        scores = np.select(
+            [
+                rolling_vol.isna(),  # Neutral if no data
+                rolling_vol < vol_low,  # Too low volatility (choppy market)
+                rolling_vol > vol_high,  # Too high volatility (risky)
+            ],
+            [0.5, 0.4, 0.5],
+            default=0.9,  # Medium volatility (favorable)
+        )
+        return pd.Series(scores, index=df.index)
 
     def calculate_all_scores(
         self,
@@ -358,8 +330,10 @@ class SignalConfidenceScorer:
             >>> scorer = SignalConfidenceScorer()
             >>> position = scorer.confidence_based_position_size(0.8, base_position_size=0.1)
         """
-        if confidence < min_confidence:
+        if not confidence >= min_confidence:  # also rejects NaN
             return 0.0
+        if min_confidence >= 1.0:
+            return min(base_position_size * 2, max_position_size)
 
         # Scale linearly from min_confidence to 1.0
         scaled_confidence = (confidence - min_confidence) / (1.0 - min_confidence)
