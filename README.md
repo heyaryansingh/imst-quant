@@ -153,6 +153,9 @@ imst analyze --sentiment
 
 # Train on the first 70% of dates, backtest the forecasts for the rest
 imst backtest --model lstm --epochs 20 --test-fraction 0.3
+
+# Compare rebalancing policies for a target allocation, net of costs
+imst rebalance --weights AAPL=0.4,JNJ=0.3,JPM=0.3 --bands 0.02,0.05
 ```
 
 ### Using Make

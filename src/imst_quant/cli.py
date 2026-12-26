@@ -2262,6 +2262,33 @@ Examples:
     )
     drift_parser.add_argument("--json", action="store_true", help="Output results as JSON")
 
+    # --- rebalance subcommand ---
+    rebalance_parser = subparsers.add_parser(
+        "rebalance",
+        help="Compare rebalancing policies over history: never, by calendar and by "
+             "drift band, net of trading costs",
+    )
+    rebalance_parser.add_argument(
+        "--features", help="Path to features parquet (default: gold/features.parquet)"
+    )
+    rebalance_parser.add_argument(
+        "--weights",
+        help="Comma-separated asset=weight targets summing to 1, e.g. AAPL=0.6,JPM=0.4 "
+             "(default: equal weight across all assets)",
+    )
+    rebalance_parser.add_argument(
+        "--bands", default="0.05,0.1",
+        help="Comma-separated drift bands to test, as absolute weight (default: 0.05,0.1)",
+    )
+    rebalance_parser.add_argument(
+        "--cost-bps", type=float, default=10.0,
+        help="Cost per dollar traded in bps (default: 10)",
+    )
+    rebalance_parser.add_argument(
+        "--return-col", default="return_1d", help="Return column (default: return_1d)"
+    )
+    rebalance_parser.add_argument("--json", action="store_true", help="Output results as JSON")
+
     # --- paper subcommand ---
     paper_parser = subparsers.add_parser(
         "paper",
@@ -10430,6 +10457,159 @@ def cmd_drift(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_rebalance(args: argparse.Namespace) -> int:
+    """Compare rebalancing policies for a target allocation over past returns.
+
+    Args:
+        args: Parsed command-line arguments.
+
+    Returns:
+        Exit code (0 for success, 1 for invalid input or missing data).
+    """
+    import json as json_module
+    import math
+
+    import numpy as np
+    import polars as pl
+
+    from imst_quant.config.settings import Settings
+    from imst_quant.utils.rebalance_strategies import simulate_policy
+
+    if not 0 <= args.cost_bps < 10_000:
+        print(f"Error: --cost-bps must be between 0 and 10000, got {args.cost_bps}")
+        return 1
+    try:
+        bands = [float(b) for b in args.bands.split(",") if b.strip()]
+    except ValueError:
+        bands = [math.nan]
+    if not all(0 < b < 1 for b in bands):
+        print(f"Error: --bands must be numbers between 0 and 1, got {args.bands!r}")
+        return 1
+
+    path = (
+        Path(args.features)
+        if args.features
+        else Path(Settings().data.gold_dir) / "features.parquet"
+    )
+    if not path.exists():
+        print(f"Error: Features file not found at {path}")
+        return 1
+    try:
+        df = pl.read_parquet(path)
+    except Exception as e:
+        print(f"Error reading features file: {e}")
+        return 1
+
+    asset_col = "asset_id" if "asset_id" in df.columns else "ticker"
+    missing = [c for c in ("date", asset_col, args.return_col) if c not in df.columns]
+    if missing:
+        print(f"Error: Missing columns {missing}. Available columns: {df.columns}")
+        return 1
+    if df["date"].dtype == pl.String:
+        df = df.with_columns(pl.col("date").str.slice(0, 10).str.to_date(strict=False))
+    if not df["date"].dtype.is_temporal():
+        print(f"Error: date column must hold dates, got {df['date'].dtype}")
+        return 1
+
+    available = sorted(str(a) for a in df[asset_col].drop_nulls().unique())
+    if args.weights:
+        target: dict = {}
+        for pair in args.weights.split(","):
+            name, sep, value = pair.partition("=")
+            name = name.strip()
+            try:
+                weight = float(value)
+            except ValueError:
+                weight = math.nan
+            if not sep or not name or name in target or not 0 < weight <= 1:
+                print(f"Error: Invalid --weights entry {pair!r}, expected asset=weight in (0, 1]")
+                return 1
+            target[name] = weight
+        unknown = [a for a in target if a not in available]
+        if unknown:
+            print(f"Error: No returns for {', '.join(unknown)}. Available: {', '.join(available)}")
+            return 1
+        total = sum(target.values())
+        if abs(total - 1) > 0.001:
+            print(f"Error: --weights must sum to 1, got {total:g}")
+            return 1
+        target = {a: w / total for a, w in target.items()}
+    else:
+        target = {a: 1 / len(available) for a in available}
+    if len(target) < 2:
+        print("Error: Need at least 2 assets to rebalance between")
+        return 1
+
+    # Only sessions where every asset has a return, so weights drift on real prices
+    panel = (
+        df.select("date", pl.col(asset_col).cast(pl.String), pl.col(args.return_col).cast(pl.Float64))
+        .filter(pl.col(asset_col).is_in(list(target)) & pl.col(args.return_col).is_finite())
+        .drop_nulls()
+        .unique(subset=["date", asset_col], keep="last")
+        .pivot(on=asset_col, index="date", values=args.return_col)
+        .sort("date")
+        .drop_nulls()
+    )
+    if panel.height < 20 or panel.width != len(target) + 1:
+        print(f"Error: Need at least 20 dates shared by all assets, got {panel.height}")
+        return 1
+
+    dates = panel["date"].to_list()
+    returns = panel.select(list(target)).to_numpy()
+    weights = np.array(list(target.values()))
+    policies = [("never", None, None)]
+    policies += [(f, f, None) for f in ("weekly", "monthly", "quarterly", "yearly")]
+    policies += [(f"band {b:.1%}", None, b) for b in bands]
+
+    years = len(returns) / 252
+    rows = []
+    for name, frequency, band in policies:
+        try:
+            sim = simulate_policy(dates, returns, weights, frequency, band, args.cost_bps)
+        except ValueError as e:
+            print(f"Error: {e}")
+            return 1
+        stats = _equity_stats(sim["returns"], 252)
+        rows.append({
+            "policy": name,
+            "cagr": (1 + stats["total_return"]) ** (1 / years) - 1,
+            **stats,
+            "rebalances": sim["rebalances"],
+            "annual_turnover": sim["turnover"] / years,
+            "annual_cost": sim["cost"] / years,
+            "max_drift": sim["max_drift"],
+        })
+
+    if args.json:
+        print(json_module.dumps({
+            "start": str(dates[0]),
+            "end": str(dates[-1]),
+            "observations": len(returns),
+            "cost_bps": args.cost_bps,
+            "target_weights": target,
+            "policies": rows,
+        }, indent=2))
+        return 0
+
+    print(f"\nRebalancing policies  {dates[0]} to {dates[-1]}  cost={args.cost_bps:g} bps")
+    print("Target: " + ", ".join(f"{a} {w:.1%}" for a, w in target.items()))
+    print("=" * 84)
+    print(
+        f"{'Policy':<12}{'CAGR':>9}{'Vol':>9}{'Sharpe':>8}{'Max DD':>9}"
+        f"{'Trades':>8}{'Turnover':>10}{'Cost/yr':>9}{'Max drift':>10}"
+    )
+    print("-" * 84)
+    for r in rows:
+        print(
+            f"{r['policy']:<12}{r['cagr']:>9.2%}{r['volatility_annualized']:>9.2%}"
+            f"{r['sharpe']:>8.2f}{r['max_drawdown']:>9.2%}{r['rebalances']:>8}"
+            f"{r['annual_turnover']:>10.1%}{r['annual_cost']:>9.3%}{r['max_drift']:>10.2%}"
+        )
+    print("-" * 84)
+    print("Turnover is the value traded per year; the initial purchase is not charged.")
+    return 0
+
+
 def cmd_paper(args: argparse.Namespace) -> int:
     """Replay an order blotter through the paper trading simulator.
 
@@ -16249,6 +16429,7 @@ COMMANDS = {
         "compare": cmd_compare,
         "taildep": cmd_taildep,
         "drift": cmd_drift,
+        "rebalance": cmd_rebalance,
         "paper": cmd_paper,
         "sigvalidate": cmd_sigvalidate,
         "stopsweep": cmd_stopsweep,

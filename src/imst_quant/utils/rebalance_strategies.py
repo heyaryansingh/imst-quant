@@ -8,10 +8,12 @@ Functions:
     threshold_rebalance: Rebalance when allocations drift beyond threshold
     volatility_based_rebalance: Adjust frequency based on market volatility
     cost_aware_rebalance: Minimize transaction costs in rebalancing
+    simulate_policy: Net returns, turnover and cost of one policy over history
 """
 
-from typing import Dict, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
+import numpy as np
 import polars as pl
 
 
@@ -281,6 +283,70 @@ def cost_aware_rebalance(
                 })
 
     return pl.DataFrame(cost_efficient_rebalancing) if cost_efficient_rebalancing else pl.DataFrame()
+
+
+def simulate_policy(
+    dates: Sequence[Any],
+    returns: np.ndarray,
+    target_weights: np.ndarray,
+    frequency: Optional[str] = None,
+    band: Optional[float] = None,
+    cost_bps: float = 10.0,
+) -> Dict[str, Any]:
+    """Hold target weights over history under one rebalancing policy.
+
+    Weights drift with returns. Trades happen at the close, on the last session
+    of each ``frequency`` period and whenever a weight is more than ``band`` from
+    target; with neither, the portfolio is bought once and left alone. Costs are
+    charged on the dollars traded, excluding the initial purchase.
+
+    Args:
+        dates: Session dates in order, one per row of ``returns``.
+        returns: Simple returns, sessions x assets.
+        target_weights: Target weight per asset, summing to 1.
+        frequency: 'daily', 'weekly', 'monthly', 'quarterly', 'yearly' or None.
+        band: Largest tolerated absolute weight drift, or None.
+        cost_bps: Cost per dollar traded in basis points.
+
+    Returns:
+        Dict with net ``returns`` per session, ``rebalances``, ``turnover`` (sum of
+        traded value over portfolio value), ``cost`` (sum of cost over portfolio
+        value) and ``max_drift`` (largest weight drift seen at a close).
+    """
+    target = np.asarray(target_weights, dtype=float)
+    if frequency:
+        periods = pl.Series(dates).dt.strftime(_get_period_format(frequency)).to_list()
+        # The last row is excluded: nothing shows whether its period ended there.
+        due = [a != b for a, b in zip(periods, periods[1:])] + [False]
+    else:
+        due = [False] * len(returns)
+
+    weights = target.copy()
+    net = np.empty(len(returns))
+    rebalances, turnover, cost, max_drift = 0, 0.0, 0.0, 0.0
+    for t, r in enumerate(returns):
+        growth = 1.0 + float(weights @ r)
+        if growth <= 0:
+            raise ValueError(f"portfolio lost everything on {dates[t]}")
+        weights = weights * (1.0 + r) / growth
+        drift = float(np.abs(weights - target).max())
+        max_drift = max(max_drift, drift)
+        if due[t] or (band is not None and drift > band):
+            traded = float(np.abs(weights - target).sum())
+            fee = traded * cost_bps / 10_000
+            growth *= 1.0 - fee
+            rebalances += 1
+            turnover += traded
+            cost += fee
+            weights = target.copy()
+        net[t] = growth - 1.0
+    return {
+        "returns": net,
+        "rebalances": rebalances,
+        "turnover": turnover,
+        "cost": cost,
+        "max_drift": max_drift,
+    }
 
 
 def _get_period_format(frequency: str) -> str:
