@@ -126,13 +126,15 @@ class PortfolioRebalancer:
         cov_matrix = returns.cov() * 252  # Annualized
         n_assets = len(returns.columns)
 
-        # Objective: minimize sum of squared differences in risk contribution
+        # Objective: squared gaps between each asset's risk share and 1/n. Shares
+        # are scale-free; raw variance contributions are ~1e-3, so their squares
+        # fell under SLSQP's tolerance and it stopped near equal weight.
         def objective(weights):
-            portfolio_var = np.dot(weights, np.dot(cov_matrix, weights))
-            marginal_contrib = np.dot(cov_matrix, weights)
-            risk_contrib = weights * marginal_contrib
-            target_risk = portfolio_var / n_assets
-            return np.sum((risk_contrib - target_risk) ** 2)
+            risk_contrib = weights * np.dot(cov_matrix, weights)
+            portfolio_var = risk_contrib.sum()
+            if portfolio_var <= 0:
+                return 0.0
+            return np.sum((risk_contrib / portfolio_var - 1 / n_assets) ** 2)
 
         # Constraints
         constraints = [
@@ -152,6 +154,7 @@ class PortfolioRebalancer:
             method="SLSQP",
             bounds=bounds,
             constraints=constraints,
+            options={"ftol": 1e-12, "maxiter": 500},
         )
 
         if result.success:
@@ -202,6 +205,7 @@ class PortfolioRebalancer:
             method="SLSQP",
             bounds=bounds,
             constraints=constraints,
+            options={"ftol": 1e-12, "maxiter": 500},
         )
 
         if result.success:
@@ -211,6 +215,17 @@ class PortfolioRebalancer:
             weights = init_weights
 
         return pd.Series(weights, index=returns.columns)
+
+    @staticmethod
+    def _align_weights(
+        current_weights: pd.Series, target_weights: pd.Series
+    ) -> Tuple[pd.Series, pd.Series]:
+        """Match both books by asset; an asset absent from one side has weight 0."""
+        assets = current_weights.index.union(target_weights.index, sort=False)
+        return (
+            current_weights.reindex(assets, fill_value=0.0),
+            target_weights.reindex(assets, fill_value=0.0),
+        )
 
     def check_rebalance_needed(
         self,
@@ -227,11 +242,14 @@ class PortfolioRebalancer:
             Tuple of (rebalance_needed, weight_drift)
         """
         # Calculate drift
+        current_weights, target_weights = self._align_weights(
+            current_weights, target_weights
+        )
         drift = (current_weights - target_weights).abs()
 
         # Check if any asset exceeds threshold
         max_drift = drift.max()
-        rebalance_needed = max_drift > self.rebalance_threshold
+        rebalance_needed = bool(max_drift > self.rebalance_threshold)
 
         logger.info("Rebalance check",
                    max_drift=max_drift,
@@ -257,6 +275,9 @@ class PortfolioRebalancer:
             DataFrame with trade details (asset, current_value, target_value, trade_value)
         """
         # Calculate values
+        current_weights, target_weights = self._align_weights(
+            current_weights, target_weights
+        )
         current_values = current_weights * portfolio_value
         target_values = target_weights * portfolio_value
         trade_values = target_values - current_values
