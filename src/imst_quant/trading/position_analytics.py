@@ -127,8 +127,8 @@ def _max_streak(positions: List[Position], winning: bool) -> int:
     current_streak = 0
 
     for pos in positions:
-        is_win = pos.pnl > 0
-        if is_win == winning:
+        # A breakeven position is neither a win nor a loss and ends both streaks
+        if (pos.pnl > 0) if winning else (pos.pnl < 0):
             current_streak += 1
             max_streak = max(max_streak, current_streak)
         else:
@@ -151,8 +151,11 @@ def position_size_correlation(positions: List[Position]) -> Tuple[float, float]:
     sizes = [abs(p.quantity * p.entry_price) for p in positions]
     pnls = [p.pnl for p in positions]
 
+    if len(set(sizes)) == 1 or len(set(pnls)) == 1:
+        return 0.0, 1.0  # correlation with a constant is undefined
+
     corr, p_value = stats.pearsonr(sizes, pnls)
-    return corr, p_value
+    return float(corr), float(p_value)
 
 
 def profit_factor_by_size_quintile(positions: List[Position]) -> Dict[str, float]:
@@ -173,7 +176,8 @@ def profit_factor_by_size_quintile(positions: List[Position]) -> Dict[str, float
         for p in positions
     ])
 
-    df["quintile"] = pd.qcut(df["size"], q=5, labels=["Q1", "Q2", "Q3", "Q4", "Q5"])
+    # Rank first: repeated sizes would give qcut duplicate bin edges, which it rejects
+    df["quintile"] = pd.qcut(df["size"].rank(method="first"), q=5, labels=["Q1", "Q2", "Q3", "Q4", "Q5"])
 
     results = {}
     for q in ["Q1", "Q2", "Q3", "Q4", "Q5"]:
@@ -214,7 +218,7 @@ def hold_time_performance(positions: List[Position]) -> pd.DataFrame:
     # Define buckets
     bins = [0, 4, 12, 24, 48, 168, float('inf')]
     labels = ["<4h", "4-12h", "12-24h", "1-2d", "2-7d", ">7d"]
-    df["bucket"] = pd.cut(df["hold_hours"], bins=bins, labels=labels)
+    df["bucket"] = pd.cut(df["hold_hours"], bins=bins, labels=labels, include_lowest=True)
 
     # Aggregate
     results = []
@@ -253,7 +257,8 @@ def entry_timing_quality(positions: List[Position], market_data: pd.DataFrame) -
         Dictionary with timing metrics:
         - avg_entry_vs_daily_low: How close entry was to daily low (0-1, higher is better)
         - avg_exit_vs_daily_high: How close exit was to daily high (0-1, higher is better)
-        - missed_profit_pct: Average unrealized profit from not selling at daily high
+        - missed_profit_pct: Average extra return on the entry price from exiting at
+          the best price of the exit day
     """
     entry_scores = []
     exit_scores = []
@@ -304,11 +309,8 @@ def entry_timing_quality(positions: List[Position], market_data: pd.DataFrame) -
             exit_scores.append(exit_score)
 
             # Missed profit
-            actual_pnl_per_share = abs(pos.exit_price - pos.entry_price)
-            potential_pnl_per_share = abs(best_exit - pos.entry_price)
-            if actual_pnl_per_share > 0:
-                missed_pct = (potential_pnl_per_share - actual_pnl_per_share) / actual_pnl_per_share
-                missed_profits.append(missed_pct)
+            if pos.entry_price > 0:
+                missed_profits.append(abs(best_exit - pos.exit_price) / pos.entry_price)
 
     return {
         "avg_entry_vs_daily_low": np.mean(entry_scores) if entry_scores else 0.0,

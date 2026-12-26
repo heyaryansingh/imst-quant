@@ -9,9 +9,8 @@ Identifies recurring patterns in trading behavior:
 """
 
 from dataclasses import dataclass
-from datetime import datetime, time
-from typing import List, Dict, Tuple, Optional
-from collections import defaultdict
+from typing import Dict, List, Optional
+
 import pandas as pd
 import numpy as np
 from scipy import stats
@@ -45,20 +44,23 @@ def cluster_trades_by_behavior(
         min_samples: Minimum samples per cluster
 
     Returns:
-        DataFrame with added 'cluster' column
+        Copy of the trades with a 'cluster' column. -1 marks trades in no cluster,
+        including those missing a feature.
     """
     if features is None:
         features = ['pnl', 'hold_duration_hours', 'position_size']
 
     # Standardize features
-    X = trades_df[features].copy()
-    X = (X - X.mean()) / X.std()
+    X = trades_df[features].dropna()
+    # A constant feature separates nothing; dividing by its 0 std would give NaN
+    X = (X - X.mean()) / X.std().replace(0, 1).fillna(1)
 
-    # DBSCAN clustering
-    clustering = DBSCAN(eps=eps, min_samples=min_samples)
-    trades_df['cluster'] = clustering.fit_predict(X)
+    labels = pd.Series(-1, index=range(len(trades_df)))
+    if len(X):
+        complete = trades_df[features].notna().all(axis=1).to_numpy()
+        labels[complete] = DBSCAN(eps=eps, min_samples=min_samples).fit_predict(X)
 
-    return trades_df
+    return trades_df.assign(cluster=labels.to_numpy())
 
 
 def analyze_time_of_day_patterns(trades_df: pd.DataFrame) -> pd.DataFrame:
@@ -68,13 +70,16 @@ def analyze_time_of_day_patterns(trades_df: pd.DataFrame) -> pd.DataFrame:
         trades_df: DataFrame with 'entry_time' and 'pnl' columns
 
     Returns:
-        DataFrame with hourly statistics
+        DataFrame with hourly statistics. dominant_cluster is -1 unless the trades
+        went through cluster_trades_by_behavior first.
     """
-    trades_df['hour'] = pd.to_datetime(trades_df['entry_time']).dt.hour
+    trades_df = trades_df.assign(hour=pd.to_datetime(trades_df['entry_time']).dt.hour)
+    if 'cluster' not in trades_df:
+        trades_df['cluster'] = -1
 
     hourly_stats = trades_df.groupby('hour').agg({
         'pnl': ['count', 'mean', 'std', lambda x: (x > 0).mean()],
-        'cluster': lambda x: x.mode()[0] if len(x) > 0 else -1
+        'cluster': lambda x: x.mode()[0]
     }).reset_index()
 
     hourly_stats.columns = ['hour', 'count', 'avg_pnl', 'pnl_std', 'win_rate', 'dominant_cluster']
@@ -102,7 +107,9 @@ def analyze_day_of_week_patterns(trades_df: pd.DataFrame) -> pd.DataFrame:
     Returns:
         DataFrame with daily statistics
     """
-    trades_df['day_of_week'] = pd.to_datetime(trades_df['entry_time']).dt.day_name()
+    trades_df = trades_df.assign(
+        day_of_week=pd.to_datetime(trades_df['entry_time']).dt.day_name()
+    )
 
     daily_stats = trades_df.groupby('day_of_week').agg({
         'pnl': ['count', 'mean', 'std', lambda x: (x > 0).mean()],
@@ -229,32 +236,15 @@ def analyze_consecutive_trades(
         # Autocorrelation
         corr = wins.autocorr(lag=lag)
 
-        # Conditional probabilities
-        win_indices = wins[wins == 1].index
-        loss_indices = wins[wins == 0].index
-
-        # Win after win
-        waw_count = 0
-        waw_total = 0
-        for idx in win_indices:
-            if idx + lag < len(wins):
-                waw_total += 1
-                if wins.iloc[idx + lag] == 1:
-                    waw_count += 1
-
-        # Loss after loss
-        lal_count = 0
-        lal_total = 0
-        for idx in loss_indices:
-            if idx + lag < len(wins):
-                lal_total += 1
-                if wins.iloc[idx + lag] == 0:
-                    lal_count += 1
+        # Outcome of each trade given the one `lag` trades before, by position:
+        # index labels need not be 0..n-1 after filtering or sorting
+        before, after = wins.to_numpy()[:-lag], wins.to_numpy()[lag:]
+        after_win, after_loss = after[before == 1], after[before == 0]
 
         results[lag] = {
             'correlation': corr,
-            'win_after_win': waw_count / waw_total if waw_total > 0 else 0.0,
-            'loss_after_loss': lal_count / lal_total if lal_total > 0 else 0.0,
+            'win_after_win': float(after_win.mean()) if len(after_win) else 0.0,
+            'loss_after_loss': float(1 - after_loss.mean()) if len(after_loss) else 0.0,
         }
 
     return results
@@ -269,8 +259,7 @@ def analyze_seasonal_patterns(trades_df: pd.DataFrame) -> pd.DataFrame:
     Returns:
         DataFrame with monthly statistics
     """
-    trades_df['month'] = pd.to_datetime(trades_df['entry_time']).dt.month
-    trades_df['quarter'] = pd.to_datetime(trades_df['entry_time']).dt.quarter
+    trades_df = trades_df.assign(month=pd.to_datetime(trades_df['entry_time']).dt.month)
 
     monthly_stats = trades_df.groupby('month').agg({
         'pnl': ['count', 'mean', 'std', lambda x: (x > 0).mean()],
@@ -291,23 +280,33 @@ def identify_overtrading_periods(
 ) -> pd.DataFrame:
     """Find periods of excessive trading (potential overtrading).
 
+    Each day is compared with the trading days before it. Including the day itself
+    would cap its z-score at (n - 1) / sqrt(n), below 2 for a 5-day window.
+
     Args:
         trades_df: DataFrame with 'entry_time' and 'pnl' columns
-        window_days: Rolling window for trade counting
+        window_days: Number of preceding trading days forming the baseline. Days
+            with fewer than 3 (or window_days, if smaller) before them are not judged.
         normal_threshold: Std deviations above mean to flag overtrading
 
     Returns:
         DataFrame with flagged overtrading periods
     """
-    trades_df['entry_date'] = pd.to_datetime(trades_df['entry_time']).dt.date
+    trades_df = trades_df.assign(entry_date=pd.to_datetime(trades_df['entry_time']).dt.date)
 
     # Count trades per day
     daily_counts = trades_df.groupby('entry_date').size().reset_index(name='trade_count')
     daily_counts['entry_date'] = pd.to_datetime(daily_counts['entry_date'])
 
-    # Rolling average
-    daily_counts['rolling_avg'] = daily_counts['trade_count'].rolling(window=window_days, min_periods=1).mean()
-    daily_counts['rolling_std'] = daily_counts['trade_count'].rolling(window=window_days, min_periods=1).std()
+    baseline = daily_counts['trade_count'].shift(1).rolling(
+        window=window_days, min_periods=min(3, window_days)
+    )
+    daily_counts['rolling_avg'] = baseline.mean()
+    # Counts vary by about sqrt(mean) by chance alone, so a run of identical days
+    # must not make a single extra trade look extreme
+    daily_counts['rolling_std'] = np.maximum(
+        baseline.std().fillna(0.0), np.sqrt(daily_counts['rolling_avg'])
+    )
 
     # Flag overtrading
     daily_counts['overtrading'] = (
@@ -348,14 +347,15 @@ def pattern_summary(trades_df: pd.DataFrame) -> List[TradePattern]:
             win_rate=float(best_hours['win_rate'].mean()),
             confidence=0.85,
             recommendations=[
-                f"Focus trading during {best_hours['hour'].iloc[0]}:00-{best_hours['hour'].iloc[-1]}:00",
+                "Focus trading during the hours starting "
+                + ", ".join(f"{h}:00" for h in best_hours['hour']),
                 "Reduce or avoid trading during off-peak hours"
             ]
         ))
 
     # Day of week patterns
     daily = analyze_day_of_week_patterns(trades_df)
-    best_days = daily.nlargest(2, 'avg_pnl')
+    best_days = daily[daily['avg_pnl'] > 0].nlargest(2, 'avg_pnl')
 
     if len(best_days) > 0:
         patterns.append(TradePattern(
